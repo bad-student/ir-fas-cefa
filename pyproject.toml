@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ir-fas-cefa"
+version = "0.1.0"
+description = "Edge-Lightweight Single-Modal IR Face Anti-Spoofing (IR-MiniFASNet-CDC) for CASIA-SURF CeFA"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "numpy>=1.23.0",
+    "opencv-python>=4.7.0",
+    "scikit-learn>=1.2.0",
+    "onnx>=1.14.0",
+    "onnxruntime>=1.15.0",
+]
+
+[project.scripts]
+ir-fas-infer = "ir_fas.inference:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

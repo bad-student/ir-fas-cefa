@@ -1,0 +1,71 @@
+"""Configuration management for IR-MiniFASNet-CDC training, evaluation, and export."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, Tuple
+
+
+def get_kernel_size(height: int, width: int) -> Tuple[int, int]:
+    """Compute Stage-3 global depthwise pooling kernel size for arbitrary input resolution."""
+    return ((height + 15) // 16, (width + 15) // 16)
+
+
+@dataclass
+class IRFASConfig:
+    """Hyperparameters and configuration for IR-MiniFASNet-CDC."""
+
+    input_size: int = 128
+    num_channels: int = 1
+    num_classes: int = 2
+    embedding_size: int = 128
+    width_mult: float = 1.0
+    cdc_theta: float = 0.7
+    dropout: float = 0.75
+
+    # Cloud GPU Training settings
+    epochs: int = 50
+    warmup_epochs: int = 3
+    batch_size: int = 256
+    lr: float = 1e-3
+    weight_decay: float = 5e-4
+    lambda_cls: float = 1.0
+    lambda_pix: float = 0.5
+    lambda_ft: float = 0.3
+    focal_gamma: float = 1.5
+    label_smoothing: float = 0.05
+
+    # 6-attack synthesis probabilities
+    p_cutout: float = 0.25
+    p_partial: float = 0.25
+    p_replay_glare: float = 0.30
+    p_curved_shade: float = 0.25
+    p_ir_illum: float = 0.70
+
+    # Dataset settings ("cefa": 1=Real,0=Spoof -> mapped to 0=Real,1=Spoof)
+    label_mode: str = "cefa"
+    seed: int = 42
+
+    @property
+    def mask_size(self) -> int:
+        return self.input_size // 8
+
+    @property
+    def conv6_kernel(self) -> Tuple[int, int]:
+        return get_kernel_size(self.input_size, self.input_size)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def save_json(self, path: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def from_json(cls, path: str) -> "IRFASConfig":
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        valid_keys = {k for k in cls.__dataclass_fields__}
+        filtered = {k: v for k, v in data.items() if k in valid_keys}
+        return cls(**filtered)

@@ -1,0 +1,42 @@
+# 虚拟环境与 Python 缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# 训练产物与模型权重
+output/*
+!output/.gitkeep
+models/*
+!models/.gitkeep
+*.onnx
+*.pth
+*.pt
+*.ckpt
+*.engine
+runs/
+logs/
+*.log
+
+# 数据与实验记录
+data/
+datasets/
+wandb/
+tensorboard/
+
+# 环境变量与密钥
+.env
+.env.*
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store

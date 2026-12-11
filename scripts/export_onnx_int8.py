@@ -1,0 +1,267 @@
+"""Reparameterize Rep-CDC, prune training heads, export ONNX, and quantize to INT8.
+
+Usage:
+    python scripts/export_onnx_int8.py \
+        --checkpoint ./output/ir_cefa_4_1/checkpoint_best.pth \
+        --output-onnx ./models/ir_cefa_fp32.onnx \
+        --output-int8 ./models/ir_cefa_int8.onnx \
+        --quant-mode static --calib-dir /data/CASIA-SURF-CeFA/ir_calib
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import numpy as np
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ir_fas.dataset import read_ir_grayscale
+from ir_fas.model import IRMiniFASNetCDC, build_ir_minifas_cdc, summarize_edge_budget
+
+
+def load_trained_model(
+    checkpoint_path: str,
+    input_size: int = 128,
+    width_mult: float = 1.0,
+    cdc_theta: float = 0.7,
+) -> Tuple[IRMiniFASNetCDC, int]:
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    cfg = ckpt.get("config", ckpt.get("args", {}))
+    input_size = int(cfg.get("input_size", input_size))
+    width_mult = float(cfg.get("width_mult", width_mult))
+    cdc_theta = float(cfg.get("cdc_theta", cdc_theta))
+
+    model = build_ir_minifas_cdc(
+        input_size=input_size,
+        num_channels=int(cfg.get("num_channels", 1)),
+        num_classes=int(cfg.get("num_classes", 2)),
+        embedding_size=int(cfg.get("embedding_size", 128)),
+        cdc_theta=cdc_theta,
+        width_mult=width_mult,
+        include_aux_heads=True,
+    )
+    state_dict = ckpt.get("model_state_dict", ckpt)
+    cleaned = {
+        (k[len("module.") :] if k.startswith("module.") else k): v
+        for k, v in state_dict.items()
+    }
+    incompat = model.load_state_dict(cleaned, strict=False)
+    missing_backbone = [
+        k for k in incompat.missing_keys
+        if not k.startswith(("ft_generator.", "pix_head."))
+    ]
+    if missing_backbone:
+        print(f"[Warning] Missing backbone keys in checkpoint: {missing_backbone}")
+    if incompat.unexpected_keys:
+        print(f"[Warning] Unexpected keys in checkpoint: {incompat.unexpected_keys}")
+    model.eval()
+    return model, input_size
+
+
+def verify_reparameterization_equivalence(
+    train_model: IRMiniFASNetCDC, deploy_model: IRMiniFASNetCDC, input_size: int
+) -> float:
+    """Verify Rep-CDC algebraic folding matches eval() logits numerically."""
+    train_model.eval()
+    deploy_model.eval()
+    x = torch.randn(4, 1, input_size, input_size)
+    with torch.no_grad():
+        y_train = train_model(x)
+        y_deploy = deploy_model(x)
+    max_diff = float((y_train - y_deploy).abs().max().item())
+    assert max_diff < 1e-4, f"Rep-CDC folding mismatch too large: {max_diff}"
+    return max_diff
+
+
+def export_deploy_onnx(
+    deploy_model: IRMiniFASNetCDC, output_path: str, input_size: int = 128
+) -> str:
+    import onnx
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    deploy_model.eval()
+    dummy = torch.randn(1, 1, input_size, input_size)
+
+    torch.onnx.export(
+        deploy_model,
+        dummy,
+        output_path,
+        input_names=["ir_input"],
+        output_names=["logits"],
+        export_params=True,
+        opset_version=13,
+        do_constant_folding=True,
+        dynamic_axes={"ir_input": {0: "batch_size"}, "logits": {0: "batch_size"}},
+    )
+
+    model_onnx = onnx.load(output_path)
+    try:
+        import onnxsim
+
+        simplified, ok = onnxsim.simplify(model_onnx)
+        if ok:
+            model_onnx = simplified
+            onnx.save(model_onnx, output_path)
+    except Exception as exc:
+        if not isinstance(exc, ImportError):
+            print(f"[Warning] onnxsim simplification skipped: {exc}")
+
+    onnx.checker.check_model(model_onnx)
+    return output_path
+
+
+def _collect_calibration_arrays(
+    calib_dir: Optional[str], input_size: int, max_samples: int = 200
+) -> List[np.ndarray]:
+    arrays: List[np.ndarray] = []
+    if calib_dir and os.path.isdir(calib_dir):
+        import cv2
+
+        exts = {".jpg", ".jpeg", ".png", ".bmp"}
+        paths = [p for p in sorted(Path(calib_dir).rglob("*")) if p.suffix.lower() in exts]
+        for p in paths[:max_samples]:
+            img = read_ir_grayscale(str(p))
+            img = cv2.resize(img, (input_size, input_size), interpolation=cv2.INTER_AREA)
+            arr = ((img.astype(np.float32) / 255.0 - 0.5) / 0.5)[None, None, :, :]
+            arrays.append(arr)
+    if not arrays:
+        rng = np.random.RandomState(42)
+        for _ in range(32):
+            arrays.append(
+                rng.uniform(-1.0, 1.0, (1, 1, input_size, input_size)).astype(np.float32)
+            )
+    return arrays
+
+
+def quantize_onnx_int8(
+    fp32_onnx_path: str,
+    int8_onnx_path: str,
+    input_size: int = 128,
+    quant_mode: str = "dynamic",
+    calib_dir: Optional[str] = None,
+) -> str:
+    from onnxruntime.quantization import (
+        CalibrationDataReader,
+        QuantFormat,
+        QuantType,
+        quantize_dynamic,
+        quantize_static,
+    )
+
+    os.makedirs(os.path.dirname(os.path.abspath(int8_onnx_path)), exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        source_onnx = fp32_onnx_path
+        try:
+            from onnxruntime.quantization.shape_inference import quant_pre_process
+
+            prep_path = os.path.join(tmp_dir, "preprocessed.onnx")
+            quant_pre_process(fp32_onnx_path, prep_path)
+            if os.path.isfile(prep_path):
+                source_onnx = prep_path
+        except Exception as exc:
+            print(f"[Warning] ONNX quant_pre_process skipped: {exc}")
+
+        if quant_mode == "static":
+            calib_arrays = _collect_calibration_arrays(calib_dir, input_size)
+
+            class IRCalibReader(CalibrationDataReader):
+                def __init__(self, data: List[np.ndarray]):
+                    self._iter = iter([{"ir_input": arr} for arr in data])
+
+                def get_next(self):
+                    return next(self._iter, None)
+
+            quantize_static(
+                model_input=source_onnx,
+                model_output=int8_onnx_path,
+                calibration_data_reader=IRCalibReader(calib_arrays),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+            )
+        else:
+            quantize_dynamic(
+                model_input=source_onnx,
+                model_output=int8_onnx_path,
+                weight_type=QuantType.QUInt8,
+            )
+    return int8_onnx_path
+
+
+def benchmark_onnx(onnx_path: str, input_size: int = 128, runs: int = 100) -> float:
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+    input_name = sess.get_inputs()[0].name
+    x = np.random.randn(1, 1, input_size, input_size).astype(np.float32)
+    for _ in range(10):
+        sess.run(None, {input_name: x})
+
+    t0 = time.perf_counter()
+    for _ in range(runs):
+        sess.run(None, {input_name: x})
+    return (time.perf_counter() - t0) * 1000.0 / runs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Export & Quantize IR-MiniFASNet-CDC to ONNX INT8"
+    )
+    parser.add_argument("--checkpoint", type=str, required=True)
+    parser.add_argument("--output-onnx", type=str, default="./models/ir_cefa_fp32.onnx")
+    parser.add_argument("--output-int8", type=str, default="./models/ir_cefa_int8.onnx")
+    parser.add_argument("--input-size", type=int, default=128)
+    parser.add_argument(
+        "--quant-mode", type=str, default="dynamic", choices=["dynamic", "static"]
+    )
+    parser.add_argument("--calib-dir", type=str, default=None)
+    args = parser.parse_args()
+
+    train_model, input_size = load_trained_model(
+        args.checkpoint, input_size=args.input_size
+    )
+    deploy_model = train_model.get_deploy_model()
+
+    max_diff = verify_reparameterization_equivalence(
+        train_model, deploy_model, input_size
+    )
+    budget = summarize_edge_budget(deploy_model, input_size)
+    print(f"[OK] Rep-CDC folded cleanly (max logit diff={max_diff:.2e})")
+    print(
+        f"[Edge Budget] Params: {budget['params_M']:.2f}M | MACs: {budget['macs_M']:.2f}M"
+    )
+
+    export_deploy_onnx(deploy_model, args.output_onnx, input_size)
+    fp32_kb = os.path.getsize(args.output_onnx) / 1024.0
+    print(f"[OK] FP32 ONNX exported: {args.output_onnx} ({fp32_kb:.1f} KB)")
+
+    quantize_onnx_int8(
+        args.output_onnx,
+        args.output_int8,
+        input_size=input_size,
+        quant_mode=args.quant_mode,
+        calib_dir=args.calib_dir,
+    )
+    int8_kb = os.path.getsize(args.output_int8) / 1024.0
+    print(
+        f"[OK] INT8 ONNX quantized ({args.quant_mode}): {args.output_int8} ({int8_kb:.1f} KB)"
+    )
+
+    fp32_ms = benchmark_onnx(args.output_onnx, input_size)
+    int8_ms = benchmark_onnx(args.output_int8, input_size)
+    print(f"[CPU Latency] FP32: {fp32_ms:.2f} ms/img | INT8: {int8_ms:.2f} ms/img")
+
+
+if __name__ == "__main__":
+    main()
