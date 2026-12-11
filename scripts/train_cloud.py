@@ -123,6 +123,8 @@ def train(args: argparse.Namespace) -> None:
         "p_partial",
         "p_replay_glare",
         "p_curved_shade",
+        "p_print_artifacts",
+        "p_mask3d_artifacts",
         "p_ir_illum",
         "label_mode",
         "seed",
@@ -195,6 +197,8 @@ def train(args: argparse.Namespace) -> None:
             p_partial=cfg.p_partial,
             p_replay_glare=cfg.p_replay_glare,
             p_curved_shade=cfg.p_curved_shade,
+            p_print_artifacts=cfg.p_print_artifacts,
+            p_mask3d_artifacts=cfg.p_mask3d_artifacts,
             p_ir_illum=cfg.p_ir_illum,
         )
         train_ds = CASIACeFAIRDataset(
@@ -202,6 +206,7 @@ def train(args: argparse.Namespace) -> None:
             input_size=cfg.input_size,
             mask_size=cfg.mask_size,
             is_train=True,
+            seed=cfg.seed,
             augmentor=augmentor,
         )
         val_ds = CASIACeFAIRDataset(
@@ -383,7 +388,7 @@ def train(args: argparse.Namespace) -> None:
             best_acer = float(val_metrics["acer"])
             torch.save(ckpt_payload, os.path.join(args.output_dir, "checkpoint_best.pth"))
             print(
-                f"  -> Saved new best checkpoint (ACER={best_acer*100:.2f}%, thr={val_metrics['eer_threshold']:.4f})"
+                f"  -> Saved new best checkpoint (ACER={best_acer*100:.2f}%, thr={val_metrics['threshold']:.4f})"
             )
 
     with open(os.path.join(args.output_dir, "train_history.json"), "w", encoding="utf-8") as f:
@@ -426,6 +431,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--p-partial", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)
     parser.add_argument("--p-curved-shade", type=float, default=None)
+    parser.add_argument("--p-print-artifacts", type=float, default=None)
+    parser.add_argument("--p-mask3d-artifacts", type=float, default=None)
     parser.add_argument("--p-ir-illum", type=float, default=None)
     parser.add_argument("--balanced-sampler", action="store_true")
     parser.add_argument("--amp", action="store_true")

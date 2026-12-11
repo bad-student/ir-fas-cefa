@@ -197,6 +197,29 @@ class TestIRFASProject(unittest.TestCase):
         self.assertEqual(m["per_attack_apcer"]["cutout_mask"], 1.0)
         self.assertEqual(m["per_attack_apcer"]["mask_3d"], 0.0)
 
+    def test_attack_type_matches_ancestor_dirs_but_not_temp_prefix(self):
+        from ir_fas.dataset import UNKNOWN_ATTACK, infer_attack_type
+
+        # 关键词位于祖先目录（自定义布局）应被识别
+        self.assertEqual(
+            infer_attack_type("/data/print_flat/002/ir/x.png", 1), "print_flat"
+        )
+        # 绝对路径前缀中的无关词（/var/folders 的 "fold"）不应造成误判
+        self.assertEqual(
+            infer_attack_type(
+                "/var/folders/xy/abc/T/tmpq1w2e3/001/ir/sample.png", 1
+            ),
+            UNKNOWN_ATTACK,
+        )
+
+    def test_resolve_threshold_priority(self):
+        from evaluate import _resolve_threshold
+
+        self.assertAlmostEqual(_resolve_threshold(0.3, [None]), 0.3)
+        self.assertAlmostEqual(
+            _resolve_threshold(None, [None], ckpt_threshold=0.42), 0.42
+        )
+
     def test_inference_import_keeps_torch_out(self):
         import subprocess
 

@@ -44,6 +44,8 @@ class IRFASConfig:
     p_partial: float = 0.25
     p_replay_glare: float = 0.30
     p_curved_shade: float = 0.25
+    p_print_artifacts: float = 0.60
+    p_mask3d_artifacts: float = 0.60
     p_ir_illum: float = 0.70
 
     # Dataset settings ("cefa": 1=Real,0=Spoof -> mapped to 0=Real,1=Spoof)

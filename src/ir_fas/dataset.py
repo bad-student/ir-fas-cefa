@@ -50,8 +50,9 @@ def infer_attack_type(
             if cat in low:
                 return cat
 
-    # 只匹配文件名与所在目录，避免绝对路径中的无关词（如 macOS 的 /var/folders）造成误判
-    p = "/".join(path_str.replace("\\", "/").lower().split("/")[-2:])
+    # 匹配文件名及其上溯 3 级目录：既覆盖受试者目录层级上的类型编码，
+    # 又排除绝对路径前缀中的无关词（如 macOS 临时目录 /var/folders 中的 "fold"）
+    p = "/".join(path_str.replace("\\", "/").lower().split("/")[-4:])
     if any(k in p for k in ("cutout", "hole", "hollow", "dig")):
         return "cutout_mask"
     if any(k in p for k in ("partial", "half", "occlu", "splice", "sunglass")):
@@ -252,6 +253,8 @@ class IRSpoofAugmentor:
         p_partial: float = 0.25,
         p_replay_glare: float = 0.30,
         p_curved_shade: float = 0.25,
+        p_print_artifacts: float = 0.60,
+        p_mask3d_artifacts: float = 0.60,
         p_ir_illum: float = 0.70,
     ) -> None:
         self.input_size = input_size
@@ -260,6 +263,8 @@ class IRSpoofAugmentor:
         self.p_partial = p_partial
         self.p_replay_glare = p_replay_glare
         self.p_curved_shade = p_curved_shade
+        self.p_print_artifacts = p_print_artifacts
+        self.p_mask3d_artifacts = p_mask3d_artifacts
         self.p_ir_illum = p_ir_illum
 
     def _feather_blend(
@@ -542,9 +547,9 @@ class IRSpoofAugmentor:
                 img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
             elif atk == "print_curved" and py_rng.random() < self.p_curved_shade:
                 img = self.apply_curved_paper_shading(img, py_rng=py_rng)
-            elif atk == "print_flat" and py_rng.random() < 0.6:
+            elif atk == "print_flat" and py_rng.random() < self.p_print_artifacts:
                 img = self.apply_print_artifacts(img, py_rng=py_rng)
-            elif atk == "mask_3d" and py_rng.random() < 0.6:
+            elif atk == "mask_3d" and py_rng.random() < self.p_mask3d_artifacts:
                 img = self.apply_3d_mask_artifacts(img, py_rng=py_rng)
 
         if py_rng.random() < self.p_ir_illum:

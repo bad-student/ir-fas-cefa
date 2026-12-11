@@ -56,21 +56,38 @@ def _read_onnx_threshold(onnx_path: str) -> Optional[float]:
 
 
 def _resolve_threshold(
-    threshold: Optional[float], onnx_paths: List[Optional[str]]
+    threshold: Optional[float],
+    onnx_paths: List[Optional[str]],
+    ckpt_threshold: Optional[float] = None,
 ) -> float:
-    """确定固定工作点：显式参数 > ONNX 元数据 > 0.5，不使用被测数据的 EER。"""
+    """确定固定工作点：显式参数 > checkpoint 配置 > ONNX 元数据 > 0.5，不使用被测数据的 EER。"""
     if threshold is not None:
         return float(threshold)
+    if ckpt_threshold is not None:
+        return float(ckpt_threshold)
     for path in onnx_paths:
         if path:
             value = _read_onnx_threshold(path)
             if value is not None:
                 return value
     print(
-        "[Warn] 未指定 --threshold 且 ONNX 未携带 decision_threshold，回退 0.5；"
-        "建议在开发集上校准后显式传入"
+        "[Warn] 未指定 --threshold 且 checkpoint/ONNX 均未携带 decision_threshold，"
+        "回退 0.5；建议在开发集上校准后显式传入"
     )
     return 0.5
+
+
+def _checkpoint_decision_threshold(checkpoint_path: str) -> Optional[float]:
+    """读取 checkpoint 配置中的 decision_threshold（config 缺失或非法时返回 None）。"""
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    cfg = ckpt.get("config", ckpt.get("args", {}))
+    raw = cfg.get("decision_threshold") if isinstance(cfg, dict) else None
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
 
 
 def _softmax_real_prob(logits: np.ndarray) -> np.ndarray:
@@ -207,7 +224,12 @@ def main() -> None:
     )
     reports: Dict[str, object] = {}
     score_cache: Dict[str, np.ndarray] = {}
-    threshold = _resolve_threshold(args.threshold, [args.onnx_int8, args.onnx_fp32])
+    ckpt_threshold = (
+        _checkpoint_decision_threshold(args.checkpoint) if args.checkpoint else None
+    )
+    threshold = _resolve_threshold(
+        args.threshold, [args.onnx_int8, args.onnx_fp32], ckpt_threshold
+    )
     print(f"[Threshold] 固定工作点: {threshold:.4f}")
 
     if args.checkpoint:
