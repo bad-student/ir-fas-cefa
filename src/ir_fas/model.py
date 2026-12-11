@@ -537,7 +537,12 @@ class IRMiniFASNetCDC(nn.Module):
     def _initialize_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+                if m.out_channels == 1:
+                    nn.init.normal_(m.weight, std=0.01)
+                else:
+                    nn.init.kaiming_normal_(
+                        m.weight, mode="fan_out", nonlinearity="relu"
+                    )
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
             elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d, nn.GroupNorm)):
@@ -634,7 +639,11 @@ def summarize_edge_budget(model: nn.Module, input_size: int = 128) -> Dict[str, 
             kh, kw = mod.kernel_size
             cin_per_group = mod.in_channels // mod.groups
             macs += cout * hout * wout * cin_per_group * kh * kw
-        elif isinstance(mod, RepCDC2d) and isinstance(out, torch.Tensor):
+        elif (
+            isinstance(mod, RepCDC2d)
+            and not mod.deployed
+            and isinstance(out, torch.Tensor)
+        ):
             _, cout, hout, wout = out.shape
             kh, kw = mod.kernel_size
             cin_per_group = mod.in_channels // mod.groups

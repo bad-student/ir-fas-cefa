@@ -78,7 +78,9 @@ class TestIRFASProject(unittest.TestCase):
         self.assertIsNone(deploy_model.pix_head)
         self.assertTrue(torch.allclose(eval_logits, deploy_logits, atol=1e-5, rtol=1e-5))
 
+        train_budget = summarize_edge_budget(model, input_size=128)
         budget = summarize_edge_budget(deploy_model, input_size=128)
+        self.assertEqual(train_budget["macs"], budget["macs"])
         self.assertLess(budget["params_M"], 1.8)
         self.assertLess(budget["macs_M"], 120.0)
 

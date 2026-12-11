@@ -5,4 +5,3 @@ opencv-python>=4.7.0
 scikit-learn>=1.2.0
 onnx>=1.14.0
 onnxruntime>=1.15.0
-onnxsim>=0.4.33; platform_machine != "arm64"

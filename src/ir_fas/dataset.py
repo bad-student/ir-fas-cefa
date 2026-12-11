@@ -7,7 +7,7 @@ import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -137,6 +137,9 @@ def load_cefa_protocol(
             - "cefa": raw `1 = Real, 0 = Spoof` -> converted to `0 = Real, 1 = Spoof`.
             - "repo": raw `0 = Real, 1 = Spoof` -> kept as `0 = Real, 1 = Spoof`.
     """
+    if cefa_label_mode not in ("cefa", "repo"):
+        raise ValueError(f"Unsupported cefa_label_mode: {cefa_label_mode!r}")
+
     root = Path(root_dir)
     samples: List[CeFASample] = []
 
@@ -396,12 +399,25 @@ class IRSpoofAugmentor:
 
         return np.clip(out, 0, 255).astype(np.uint8)
 
+    def _resolve_donor(
+        self,
+        paired_real_img: Union[None, np.ndarray, Callable[[], Optional[np.ndarray]]],
+    ) -> Optional[np.ndarray]:
+        donor_img = paired_real_img() if callable(paired_real_img) else paired_real_img
+        if donor_img is None:
+            return None
+        return cv2.resize(
+            donor_img, (self.input_size, self.input_size), interpolation=cv2.INTER_AREA
+        )
+
     def __call__(
         self,
         ir_img: np.ndarray,
         label: int,
         attack_type: str,
-        paired_real_img: Optional[np.ndarray] = None,
+        paired_real_img: Union[
+            None, np.ndarray, Callable[[], Optional[np.ndarray]]
+        ] = None,
         is_train: bool = True,
         stress_eval: bool = False,
         seed: Optional[int] = None,
@@ -428,19 +444,14 @@ class IRSpoofAugmentor:
                 return img, pix_mask, 0, "real"
 
             atk = attack_type
-            if atk == "cutout_mask" and paired_real_img is not None:
-                donor = cv2.resize(
-                    paired_real_img,
-                    (self.input_size, self.input_size),
-                    interpolation=cv2.INTER_AREA,
-                )
+            donor = (
+                self._resolve_donor(paired_real_img)
+                if atk in ("cutout_mask", "partial_occlusion")
+                else None
+            )
+            if atk == "cutout_mask" and donor is not None:
                 img, pix_mask = self.synthesize_cutout_mask(img, donor, py_rng=py_rng)
-            elif atk == "partial_occlusion" and paired_real_img is not None:
-                donor = cv2.resize(
-                    paired_real_img,
-                    (self.input_size, self.input_size),
-                    interpolation=cv2.INTER_AREA,
-                )
+            elif atk == "partial_occlusion" and donor is not None:
                 img, pix_mask = self.synthesize_partial_occlusion(
                     img, donor, py_rng=py_rng
                 )
@@ -465,22 +476,17 @@ class IRSpoofAugmentor:
             return img, pix_mask, 0, "real"
 
         r = py_rng.random()
-        if paired_real_img is not None and r < self.p_cutout:
-            donor = cv2.resize(
-                paired_real_img,
-                (self.input_size, self.input_size),
-                interpolation=cv2.INTER_AREA,
-            )
+        donor = (
+            self._resolve_donor(paired_real_img)
+            if r < (self.p_cutout + self.p_partial)
+            else None
+        )
+        if donor is not None and r < self.p_cutout:
             if py_rng.random() < 0.5:
                 donor = cv2.flip(donor, 1)
             img, pix_mask = self.synthesize_cutout_mask(img, donor, py_rng=py_rng)
             atk = "cutout_mask"
-        elif paired_real_img is not None and r < (self.p_cutout + self.p_partial):
-            donor = cv2.resize(
-                paired_real_img,
-                (self.input_size, self.input_size),
-                interpolation=cv2.INTER_AREA,
-            )
+        elif donor is not None:
             if py_rng.random() < 0.5:
                 donor = cv2.flip(donor, 1)
             img, pix_mask = self.synthesize_partial_occlusion(img, donor, py_rng=py_rng)
@@ -497,6 +503,24 @@ class IRSpoofAugmentor:
             img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
 
         return img, pix_mask, 1, atk
+
+
+def _prepare_sample_tensors(
+    aug_img: np.ndarray,
+    pix_mask: np.ndarray,
+    label: int,
+    atk_type: str,
+    mask_size: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    ft_target = generate_ir_ft(aug_img, fourier_size=(mask_size, mask_size))
+    ir_norm = (aug_img.astype(np.float32) / 255.0 - 0.5) / 0.5
+    return (
+        torch.from_numpy(ir_norm).unsqueeze(0),
+        torch.from_numpy(ft_target).unsqueeze(0),
+        torch.from_numpy(pix_mask).unsqueeze(0),
+        torch.tensor(label, dtype=torch.long),
+        atk_type,
+    )
 
 
 class CASIACeFAIRDataset(Dataset):
@@ -543,8 +567,8 @@ class CASIACeFAIRDataset(Dataset):
 
         sample_seed = (self.seed + idx) if (self.stress_eval and not self.is_train) else None
         donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
-        donor = (
-            self._sample_real_donor(py_rng=donor_rng)
+        donor_loader = (
+            (lambda: self._sample_real_donor(py_rng=donor_rng))
             if ((self.is_train or self.stress_eval) and sample.label == 1)
             else None
         )
@@ -552,21 +576,13 @@ class CASIACeFAIRDataset(Dataset):
             ir_img,
             label=sample.label,
             attack_type=sample.attack_type,
-            paired_real_img=donor,
+            paired_real_img=donor_loader,
             is_train=self.is_train,
             stress_eval=self.stress_eval,
             seed=sample_seed,
         )
-
-        ft_target = generate_ir_ft(aug_img, fourier_size=(self.mask_size, self.mask_size))
-        ir_norm = (aug_img.astype(np.float32) / 255.0 - 0.5) / 0.5
-
-        return (
-            torch.from_numpy(ir_norm).unsqueeze(0),
-            torch.from_numpy(ft_target).unsqueeze(0),
-            torch.from_numpy(pix_mask).unsqueeze(0),
-            torch.tensor(label, dtype=torch.long),
-            atk_type,
+        return _prepare_sample_tensors(
+            aug_img, pix_mask, label, atk_type, self.mask_size
         )
 
 
@@ -634,8 +650,8 @@ class SyntheticIRCeFADataset(Dataset):
         atk = self.attack_types[idx]
         sample_seed = (self.seed + idx) if (self.stress_eval and not self.is_train) else None
         donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
-        donor = (
-            self.images[donor_rng.choice(self.real_indices)]
+        donor_loader = (
+            (lambda: self.images[donor_rng.choice(self.real_indices)])
             if ((self.is_train or self.stress_eval) and label == 1 and self.real_indices)
             else None
         )
@@ -643,17 +659,11 @@ class SyntheticIRCeFADataset(Dataset):
             img,
             label=label,
             attack_type=atk,
-            paired_real_img=donor,
+            paired_real_img=donor_loader,
             is_train=self.is_train,
             stress_eval=self.stress_eval,
             seed=sample_seed,
         )
-        ft_target = generate_ir_ft(aug_img, fourier_size=(self.mask_size, self.mask_size))
-        ir_norm = (aug_img.astype(np.float32) / 255.0 - 0.5) / 0.5
-        return (
-            torch.from_numpy(ir_norm).unsqueeze(0),
-            torch.from_numpy(ft_target).unsqueeze(0),
-            torch.from_numpy(pix_mask).unsqueeze(0),
-            torch.tensor(final_label, dtype=torch.long),
-            final_atk,
+        return _prepare_sample_tensors(
+            aug_img, pix_mask, final_label, final_atk, self.mask_size
         )

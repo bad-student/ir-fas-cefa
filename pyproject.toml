@@ -19,6 +19,9 @@ dependencies = [
     "onnxruntime>=1.15.0",
 ]
 
+[project.optional-dependencies]
+export = ["onnxsim>=0.4.33"]
+
 [project.scripts]
 ir-fas-infer = "ir_fas.inference:main"
 

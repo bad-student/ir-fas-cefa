@@ -15,6 +15,7 @@ Dry-run smoke test (no dataset required):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -172,7 +173,8 @@ def train(args: argparse.Namespace) -> None:
             rng = random.Random(cfg.seed)
             shuffled = list(train_samples)
             rng.shuffle(shuffled)
-            split_idx = int(0.85 * len(shuffled))
+            assert len(shuffled) >= 2, "Need at least 2 samples to split train/val"
+            split_idx = max(1, min(len(shuffled) - 1, int(0.85 * len(shuffled))))
             train_samples, val_samples = shuffled[:split_idx], shuffled[split_idx:]
 
         print(
@@ -274,10 +276,14 @@ def train(args: argparse.Namespace) -> None:
     use_amp = args.amp and device.type == "cuda"
     if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-        autocast_ctx = lambda: torch.amp.autocast("cuda", enabled=use_amp)
+
+        def autocast_ctx():
+            return torch.amp.autocast("cuda", enabled=True) if use_amp else contextlib.nullcontext()
     else:
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
-        autocast_ctx = lambda: torch.cuda.amp.autocast(enabled=use_amp)
+
+        def autocast_ctx():
+            return torch.cuda.amp.autocast(enabled=True) if use_amp else contextlib.nullcontext()
 
     start_epoch = 0
     best_acer = float("inf")

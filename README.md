@@ -10,7 +10,7 @@ A standalone, cloud-trained, edge-deployable single-modal **Near-Infrared (IR)**
   - **Dual Training-Only Supervision**:
     - `FTGenerator` (ECCV 2018): 16×16 2D-FFT spectrum supervision for screen & print artifacts.
     - `PixBiSHead` (CVPR 2019 DeepPixBiS): 16×16 pixel-wise real/spoof mask supervision for cutout masks & half-face attacks.
-  - **Edge Footprint**: ~0.47M deploy params, ~107M MACs, ONNX INT8 < 1 MB (~700 KB).
+  - **Edge Footprint**: ~0.47M deploy params, ~101.8M MACs, ONNX INT8 < 1 MB (~700 KB).
 - **6 Physical Attack Defenses**:
   1. Electronic screen replay (mobile/iPad/monitor glare & low IR reflectance)
   2. Flat printed paper (A4 / photo / coated paper)
