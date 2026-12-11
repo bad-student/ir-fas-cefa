@@ -29,6 +29,7 @@ logs/
 # 数据与实验记录
 data/
 datasets/
+protocols/
 wandb/
 tensorboard/
 
