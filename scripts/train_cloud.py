@@ -74,6 +74,7 @@ def evaluate_epoch(
     model: torch.nn.Module,
     loader: DataLoader,
     device: torch.device,
+    threshold: float = 0.5,
 ) -> Dict[str, object]:
     model.eval()
     all_labels: List[int] = []
@@ -94,7 +95,7 @@ def evaluate_epoch(
     return compute_iso_metrics(
         np.asarray(all_labels),
         np.asarray(all_real_scores),
-        threshold=None,
+        threshold=threshold,
         attack_types=all_attacks,
     )
 
@@ -117,6 +118,7 @@ def train(args: argparse.Namespace) -> None:
         "lambda_ft",
         "focal_gamma",
         "label_smoothing",
+        "decision_threshold",
         "p_cutout",
         "p_partial",
         "p_replay_glare",
@@ -216,6 +218,9 @@ def train(args: argparse.Namespace) -> None:
 
     dl_generator = torch.Generator()
     dl_generator.manual_seed(cfg.seed)
+    assert len(train_ds) >= 2, "训练集至少需要 2 个样本，否则 BatchNorm 无法训练"
+    # 尾批次只剩单样本时 BatchNorm 训练态会报错；数据集不足一个批次时保留唯一批次
+    drop_last = len(train_ds) > cfg.batch_size
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.batch_size,
@@ -225,6 +230,7 @@ def train(args: argparse.Namespace) -> None:
         pin_memory=(device.type == "cuda"),
         worker_init_fn=seed_worker if args.num_workers > 0 else None,
         generator=dl_generator,
+        drop_last=drop_last,
     )
     val_loader = DataLoader(
         val_ds,
@@ -303,6 +309,8 @@ def train(args: argparse.Namespace) -> None:
     for epoch in range(start_epoch, cfg.epochs):
         t0 = time.time()
         model.train()
+        if hasattr(train_ds, "set_epoch"):
+            train_ds.set_epoch(epoch)
         running = {"loss_total": 0.0, "loss_cls": 0.0, "loss_pix": 0.0, "loss_ft": 0.0}
         steps = 0
 
@@ -337,7 +345,9 @@ def train(args: argparse.Namespace) -> None:
         scheduler.step()
         avg_train = {k: v / max(1, steps) for k, v in running.items()}
 
-        val_metrics = evaluate_epoch(model, val_loader, device)
+        val_metrics = evaluate_epoch(
+            model, val_loader, device, threshold=cfg.decision_threshold
+        )
         elapsed = time.time() - t0
         cur_lr = optimizer.param_groups[0]["lr"]
 
@@ -406,6 +416,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda-ft", type=float, default=None)
     parser.add_argument("--focal-gamma", type=float, default=None)
     parser.add_argument("--label-smoothing", type=float, default=None)
+    parser.add_argument(
+        "--decision-threshold",
+        type=float,
+        default=None,
+        help="固定判决阈值，应在独立开发集上校准",
+    )
     parser.add_argument("--p-cutout", type=float, default=None)
     parser.add_argument("--p-partial", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)

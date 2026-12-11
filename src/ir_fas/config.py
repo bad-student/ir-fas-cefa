@@ -36,6 +36,9 @@ class IRFASConfig:
     focal_gamma: float = 1.5
     label_smoothing: float = 0.05
 
+    # 固定判决阈值：应在独立开发集上校准，训练选模、导出元数据与推理共用
+    decision_threshold: float = 0.5
+
     # 6-attack synthesis probabilities
     p_cutout: float = 0.25
     p_partial: float = 0.25

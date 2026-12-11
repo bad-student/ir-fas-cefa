@@ -16,6 +16,7 @@
   "lambda_ft": 0.3,
   "focal_gamma": 1.5,
   "label_smoothing": 0.05,
+  "decision_threshold": 0.5,
   "p_cutout": 0.25,
   "p_partial": 0.25,
   "p_replay_glare": 0.30,

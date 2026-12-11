@@ -162,16 +162,19 @@ class TestIRFASProject(unittest.TestCase):
             ir_dir.mkdir(parents=True)
             cv2.imwrite(str(ir_dir / "real.png"), real_img)
             cv2.imwrite(str(ir_dir / "replay.png"), spoof_img)
+            cv2.imwrite(str(ir_dir / "sample.png"), spoof_img)
             proto = Path(tmp) / "proto.txt"
             proto.write_text(
-                "001/profile/real.png 1\n001/ir/replay.png 0\n", encoding="utf-8"
+                "001/profile/real.png 1\n001/ir/replay.png 0\n001/ir/sample.png 0\n",
+                encoding="utf-8",
             )
             samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
-            self.assertEqual(len(samples), 2)
+            self.assertEqual(len(samples), 3)
             self.assertEqual(samples[0].label, 0)
             self.assertEqual(samples[0].attack_type, "real")
             self.assertEqual(samples[1].label, 1)
             self.assertEqual(samples[1].attack_type, "replay_screen")
+            self.assertEqual(samples[2].attack_type, "unknown")
 
     def test_iso_metrics_computation(self):
         y_true = np.array([0, 0, 0, 0, 1, 1, 1, 1])
@@ -193,6 +196,25 @@ class TestIRFASProject(unittest.TestCase):
         self.assertAlmostEqual(m["acer"], 0.625, places=6)
         self.assertEqual(m["per_attack_apcer"]["cutout_mask"], 1.0)
         self.assertEqual(m["per_attack_apcer"]["mask_3d"], 0.0)
+
+    def test_inference_import_keeps_torch_out(self):
+        import subprocess
+
+        code = (
+            "import sys; sys.path.insert(0, r'%s'); "
+            "import ir_fas.inference; "
+            "print('torch' in sys.modules)"
+        ) % str(PROJECT_ROOT / "src")
+        out = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+        self.assertEqual(out, "False")
+
+    def test_data_augmentation_seed_is_reproducible_within_epoch(self):
+        ds = SyntheticIRCeFADataset(num_samples=9, input_size=128, mask_size=16)
+        ds.set_epoch(3)
+        first = [ds[i] for i in range(len(ds))]
+        second = [ds[i] for i in range(len(ds))]
+        for a, b in zip(first, second):
+            self.assertTrue(torch.equal(a[0], b[0]))
 
     def test_onnx_export_quantization_and_inference(self):
         import warnings
@@ -217,9 +239,16 @@ class TestIRFASProject(unittest.TestCase):
             # Verify checkpoint roundtrip preserves se_module.* weights and handles DDP module. prefix
             ckpt_path = os.path.join(tmp, "ckpt.pth")
             ddp_state = {f"module.{k}": v for k, v in train_model.state_dict().items()}
-            torch.save({"model_state_dict": ddp_state, "config": {"input_size": 128}}, ckpt_path)
-            loaded_model, loaded_size = load_trained_model(ckpt_path)
+            torch.save(
+                {
+                    "model_state_dict": ddp_state,
+                    "config": {"input_size": 128, "decision_threshold": 0.42},
+                },
+                ckpt_path,
+            )
+            loaded_model, loaded_size, loaded_cfg = load_trained_model(ckpt_path)
             self.assertEqual(loaded_size, 128)
+            self.assertAlmostEqual(float(loaded_cfg["decision_threshold"]), 0.42)
             probe = torch.randn(2, 1, 128, 128)
             train_model.eval()
             with torch.no_grad():
@@ -231,19 +260,45 @@ class TestIRFASProject(unittest.TestCase):
             int8_dyn_path = os.path.join(tmp, "ir_int8_dyn.onnx")
             int8_stat_path = os.path.join(tmp, "ir_int8_stat.onnx")
 
+            calib_dir = os.path.join(tmp, "calib")
+            os.makedirs(calib_dir, exist_ok=True)
+            for i in range(3):
+                cv2.imwrite(
+                    os.path.join(calib_dir, f"calib_{i}.png"),
+                    np.random.randint(0, 255, (160, 160), dtype=np.uint8),
+                )
+
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always", torch.jit.TracerWarning)
-                export_deploy_onnx(deploy_model, fp32_path, input_size=128)
+                export_deploy_onnx(
+                    deploy_model, fp32_path, input_size=128, decision_threshold=0.42
+                )
                 tracer_warns = [
                     w for w in caught if issubclass(w.category, torch.jit.TracerWarning)
                 ]
                 self.assertEqual(len(tracer_warns), 0)
 
             quantize_onnx_int8(
-                fp32_path, int8_dyn_path, input_size=128, quant_mode="dynamic"
+                fp32_path,
+                int8_dyn_path,
+                input_size=128,
+                quant_mode="dynamic",
+                decision_threshold=0.42,
             )
+            with self.assertRaises(ValueError):
+                quantize_onnx_int8(
+                    fp32_path,
+                    os.path.join(tmp, "ir_int8_nocalib.onnx"),
+                    input_size=128,
+                    quant_mode="static",
+                )
             quantize_onnx_int8(
-                fp32_path, int8_stat_path, input_size=128, quant_mode="static"
+                fp32_path,
+                int8_stat_path,
+                input_size=128,
+                quant_mode="static",
+                calib_dir=calib_dir,
+                decision_threshold=0.42,
             )
 
             self.assertTrue(os.path.isfile(fp32_path))
@@ -253,6 +308,7 @@ class TestIRFASProject(unittest.TestCase):
             predictor = IRLivenessONNXPredictor(
                 int8_stat_path, input_size=128, use_clahe=True
             )
+            self.assertAlmostEqual(predictor.threshold, 0.42, places=4)
             dummy_ir = np.random.randint(0, 255, (160, 160), dtype=np.uint8)
             res = predictor.predict(dummy_ir)
             self.assertIn(res["status"], ("real", "spoof"))

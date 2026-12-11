@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 from typing import Dict, List, Optional, Sequence
 
 import cv2
@@ -43,13 +44,12 @@ class IRLivenessONNXPredictor:
         self,
         onnx_path: str,
         input_size: int = 128,
-        threshold: float = 0.5,
+        threshold: Optional[float] = None,
         use_clahe: bool = False,
         providers: Optional[Sequence[str]] = None,
     ) -> None:
         self.onnx_path = onnx_path
         self.input_size = input_size
-        self.threshold = threshold
         self.use_clahe = use_clahe
 
         available = set(ort.get_available_providers())
@@ -68,6 +68,24 @@ class IRLivenessONNXPredictor:
             providers=selected,
         )
         self.input_name = self.session.get_inputs()[0].name
+        self.threshold = self._resolve_threshold(threshold)
+
+    def _resolve_threshold(self, threshold: Optional[float]) -> float:
+        """确定判决阈值：显式参数 > ONNX 元数据 decision_threshold > 0.5。"""
+        if threshold is not None:
+            return float(threshold)
+        meta = self.session.get_modelmeta().custom_metadata_map or {}
+        raw = meta.get("decision_threshold")
+        if raw is not None:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+        warnings.warn(
+            "ONNX 未携带 decision_threshold，回退 0.5；建议在开发集上校准后写入元数据",
+            stacklevel=2,
+        )
+        return 0.5
 
     def predict_batch(self, ir_crops: List[np.ndarray]) -> List[Dict[str, object]]:
         if not ir_crops:
@@ -117,7 +135,12 @@ def main() -> None:
     parser.add_argument("--onnx", type=str, required=True, help="Path to FP32 or INT8 ONNX model")
     parser.add_argument("--image", type=str, required=True, help="Path to IR face crop image")
     parser.add_argument("--input-size", type=int, default=128)
-    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="判决阈值；缺省时读取 ONNX 元数据 decision_threshold，最后回退 0.5",
+    )
     parser.add_argument("--clahe", action="store_true")
     args = parser.parse_args()
 

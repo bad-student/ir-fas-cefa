@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -34,7 +34,7 @@ def load_trained_model(
     input_size: int = 128,
     width_mult: float = 1.0,
     cdc_theta: float = 0.7,
-) -> Tuple[IRMiniFASNetCDC, int]:
+) -> Tuple[IRMiniFASNetCDC, int, Dict[str, object]]:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config", ckpt.get("args", {}))
     input_size = int(cfg.get("input_size", input_size))
@@ -65,7 +65,7 @@ def load_trained_model(
     if incompat.unexpected_keys:
         print(f"[Warning] Unexpected keys in checkpoint: {incompat.unexpected_keys}")
     model.eval()
-    return model, input_size
+    return model, input_size, dict(cfg)
 
 
 def verify_reparameterization_equivalence(
@@ -74,7 +74,8 @@ def verify_reparameterization_equivalence(
     """Verify Rep-CDC algebraic folding matches eval() logits numerically."""
     train_model.eval()
     deploy_model.eval()
-    x = torch.randn(4, 1, input_size, input_size)
+    channels = int(getattr(deploy_model, "num_channels", 1))
+    x = torch.randn(4, channels, input_size, input_size)
     with torch.no_grad():
         y_train = train_model(x)
         y_deploy = deploy_model(x)
@@ -84,13 +85,17 @@ def verify_reparameterization_equivalence(
 
 
 def export_deploy_onnx(
-    deploy_model: IRMiniFASNetCDC, output_path: str, input_size: int = 128
+    deploy_model: IRMiniFASNetCDC,
+    output_path: str,
+    input_size: int = 128,
+    decision_threshold: Optional[float] = None,
 ) -> str:
     import onnx
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     deploy_model.eval()
-    dummy = torch.randn(1, 1, input_size, input_size)
+    channels = int(getattr(deploy_model, "num_channels", 1))
+    dummy = torch.randn(1, channels, input_size, input_size)
 
     torch.onnx.export(
         deploy_model,
@@ -117,7 +122,23 @@ def export_deploy_onnx(
             print(f"[Warning] onnxsim simplification skipped: {exc}")
 
     onnx.checker.check_model(model_onnx)
+    _write_onnx_metadata(output_path, decision_threshold)
     return output_path
+
+
+def _write_onnx_metadata(
+    onnx_path: str, decision_threshold: Optional[float]
+) -> None:
+    """把判决阈值写入 ONNX 元数据，供端侧推理与评测读取。"""
+    if decision_threshold is None:
+        return
+    import onnx
+
+    model = onnx.load(onnx_path)
+    onnx.helper.set_model_props(
+        model, {"decision_threshold": f"{float(decision_threshold):.6f}"}
+    )
+    onnx.save(model, onnx_path)
 
 
 def _collect_calibration_arrays(
@@ -135,11 +156,9 @@ def _collect_calibration_arrays(
             arr = ((img.astype(np.float32) / 255.0 - 0.5) / 0.5)[None, None, :, :]
             arrays.append(arr)
     if not arrays:
-        rng = np.random.RandomState(42)
-        for _ in range(32):
-            arrays.append(
-                rng.uniform(-1.0, 1.0, (1, 1, input_size, input_size)).astype(np.float32)
-            )
+        raise ValueError(
+            "静态量化需要真实校准图片：--calib-dir 不存在或目录内没有 jpg/png/bmp 图片"
+        )
     return arrays
 
 
@@ -149,6 +168,7 @@ def quantize_onnx_int8(
     input_size: int = 128,
     quant_mode: str = "dynamic",
     calib_dir: Optional[str] = None,
+    decision_threshold: Optional[float] = None,
 ) -> str:
     from onnxruntime.quantization import (
         CalibrationDataReader,
@@ -196,6 +216,7 @@ def quantize_onnx_int8(
                 model_output=int8_onnx_path,
                 weight_type=QuantType.QUInt8,
             )
+    _write_onnx_metadata(int8_onnx_path, decision_threshold)
     return int8_onnx_path
 
 
@@ -204,7 +225,13 @@ def benchmark_onnx(onnx_path: str, input_size: int = 128, runs: int = 100) -> fl
 
     sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
     input_name = sess.get_inputs()[0].name
-    x = np.random.randn(1, 1, input_size, input_size).astype(np.float32)
+    input_shape = sess.get_inputs()[0].shape
+    channels = (
+        input_shape[1]
+        if len(input_shape) > 1 and isinstance(input_shape[1], int)
+        else 1
+    )
+    x = np.random.randn(1, channels, input_size, input_size).astype(np.float32)
     for _ in range(10):
         sess.run(None, {input_name: x})
 
@@ -228,10 +255,11 @@ def main() -> None:
     parser.add_argument("--calib-dir", type=str, default=None)
     args = parser.parse_args()
 
-    train_model, input_size = load_trained_model(
+    train_model, input_size, ckpt_cfg = load_trained_model(
         args.checkpoint, input_size=args.input_size
     )
     deploy_model = train_model.get_deploy_model()
+    decision_threshold = float(ckpt_cfg.get("decision_threshold", 0.5))
 
     max_diff = verify_reparameterization_equivalence(
         train_model, deploy_model, input_size
@@ -241,8 +269,14 @@ def main() -> None:
     print(
         f"[Edge Budget] Params: {budget['params_M']:.2f}M | MACs: {budget['macs_M']:.2f}M"
     )
+    print(f"[Threshold] decision_threshold={decision_threshold:.4f} 将写入 ONNX 元数据")
 
-    export_deploy_onnx(deploy_model, args.output_onnx, input_size)
+    export_deploy_onnx(
+        deploy_model,
+        args.output_onnx,
+        input_size,
+        decision_threshold=decision_threshold,
+    )
     fp32_kb = os.path.getsize(args.output_onnx) / 1024.0
     print(f"[OK] FP32 ONNX exported: {args.output_onnx} ({fp32_kb:.1f} KB)")
 
@@ -252,6 +286,7 @@ def main() -> None:
         input_size=input_size,
         quant_mode=args.quant_mode,
         calib_dir=args.calib_dir,
+        decision_threshold=decision_threshold,
     )
     int8_kb = os.path.getsize(args.output_int8) / 1024.0
     print(

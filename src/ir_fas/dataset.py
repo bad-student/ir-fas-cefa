@@ -7,7 +7,7 @@ import random
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -24,6 +24,9 @@ ATTACK_CATEGORIES = (
     "mask_3d",
 )
 
+# 协议与路径都无法判定攻击类别时使用，避免把未知攻击误标为某一已知物理类型
+UNKNOWN_ATTACK = "unknown"
+
 
 @dataclass
 class CeFASample:
@@ -35,7 +38,10 @@ class CeFASample:
 def infer_attack_type(
     path_str: str, label: int, explicit_type: Optional[str] = None
 ) -> str:
-    """Infer standardized attack category from metadata or file path."""
+    """Infer standardized attack category from metadata or file path.
+
+    未命中任何已知关键词时返回 ``UNKNOWN_ATTACK``，而不是猜测成某一攻击类型。
+    """
     if label == 0:
         return "real"
     if explicit_type:
@@ -44,7 +50,8 @@ def infer_attack_type(
             if cat in low:
                 return cat
 
-    p = path_str.lower()
+    # 只匹配文件名与所在目录，避免绝对路径中的无关词（如 macOS 的 /var/folders）造成误判
+    p = "/".join(path_str.replace("\\", "/").lower().split("/")[-2:])
     if any(k in p for k in ("cutout", "hole", "hollow", "dig")):
         return "cutout_mask"
     if any(k in p for k in ("partial", "half", "occlu", "splice", "sunglass")):
@@ -60,7 +67,7 @@ def infer_attack_type(
         return "print_curved"
     if any(k in p for k in ("print", "paper", "photo", "a4")):
         return "print_flat"
-    return "print_flat"
+    return UNKNOWN_ATTACK
 
 
 def _resolve_ir_path(root_dir: Path, raw_token: str) -> Optional[Path]:
@@ -399,6 +406,44 @@ class IRSpoofAugmentor:
 
         return np.clip(out, 0, 255).astype(np.uint8)
 
+    def apply_print_artifacts(
+        self, img: np.ndarray, py_rng: Any = random
+    ) -> np.ndarray:
+        """模拟平面打印：半色调网纹、对比度下降与纸纤维噪声。"""
+        h, w = img.shape[:2]
+        out = img.astype(np.float32)
+        out = 128.0 + (out - 128.0) * py_rng.uniform(0.55, 0.80)
+
+        period = py_rng.uniform(2.0, 4.0)
+        phase = py_rng.uniform(0.0, float(np.pi))
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        halftone = np.sin(xx * np.pi / period + phase) * np.sin(yy * np.pi / period)
+        out += py_rng.uniform(4.0, 10.0) * halftone
+
+        fiber_rng = np.random.RandomState(py_rng.randint(0, 2**31 - 1))
+        out += fiber_rng.normal(
+            0.0, py_rng.uniform(1.0, 3.0), size=(h, w)
+        ).astype(np.float32)
+        out = cv2.GaussianBlur(out, (3, 3), py_rng.uniform(0.5, 1.0))
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    def apply_3d_mask_artifacts(
+        self, img: np.ndarray, py_rng: Any = random
+    ) -> np.ndarray:
+        """模拟低成本 3D 面具：次表面散射造成的高频缺失、曲率阴影与反射率偏移。"""
+        h, w = img.shape[:2]
+        out = img.astype(np.float32) * py_rng.uniform(0.75, 0.95)
+        out += py_rng.uniform(-8.0, 18.0)
+        out = cv2.GaussianBlur(out, (0, 0), py_rng.uniform(1.2, 2.6))
+
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cx = w * py_rng.uniform(0.38, 0.62)
+        cy = h * py_rng.uniform(0.38, 0.62)
+        radius = max(h, w) * py_rng.uniform(0.55, 0.90)
+        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) / radius
+        shade = 1.0 + py_rng.uniform(0.12, 0.28) * (1.0 - np.clip(dist, 0.0, 1.0) ** 2)
+        return np.clip(out * shade, 0, 255).astype(np.uint8)
+
     def _resolve_donor(
         self,
         paired_real_img: Union[None, np.ndarray, Callable[[], Optional[np.ndarray]]],
@@ -481,23 +526,26 @@ class IRSpoofAugmentor:
             if r < (self.p_cutout + self.p_partial)
             else None
         )
+        # 合成只改变图像内容，返回的攻击类型仍保留样本的真实类型，供分项指标使用
+        atk = attack_type
         if donor is not None and r < self.p_cutout:
             if py_rng.random() < 0.5:
                 donor = cv2.flip(donor, 1)
             img, pix_mask = self.synthesize_cutout_mask(img, donor, py_rng=py_rng)
-            atk = "cutout_mask"
         elif donor is not None:
             if py_rng.random() < 0.5:
                 donor = cv2.flip(donor, 1)
             img, pix_mask = self.synthesize_partial_occlusion(img, donor, py_rng=py_rng)
-            atk = "partial_occlusion"
         else:
             pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
-            atk = attack_type
             if atk == "replay_screen" and py_rng.random() < self.p_replay_glare:
                 img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
             elif atk == "print_curved" and py_rng.random() < self.p_curved_shade:
                 img = self.apply_curved_paper_shading(img, py_rng=py_rng)
+            elif atk == "print_flat" and py_rng.random() < 0.6:
+                img = self.apply_print_artifacts(img, py_rng=py_rng)
+            elif atk == "mask_3d" and py_rng.random() < 0.6:
+                img = self.apply_3d_mask_artifacts(img, py_rng=py_rng)
 
         if py_rng.random() < self.p_ir_illum:
             img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
@@ -548,14 +596,40 @@ class CASIACeFAIRDataset(Dataset):
             input_size=input_size, mask_size=mask_size
         )
         self.real_indices = [i for i, s in enumerate(self.samples) if s.label == 0]
+        self._real_by_subject: Dict[str, List[int]] = {}
+        for i in self.real_indices:
+            self._real_by_subject.setdefault(
+                self._subject_key(self.samples[i].ir_path), []
+            ).append(i)
+        self._epoch = 0
 
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _sample_real_donor(self, py_rng: Any = random) -> Optional[np.ndarray]:
-        if not self.real_indices:
+    def set_epoch(self, epoch: int) -> None:
+        """更新轮次，使训练增强的随机源按 (seed, epoch, idx) 确定化。"""
+        self._epoch = int(epoch)
+
+    @staticmethod
+    def _subject_key(ir_path: str) -> str:
+        """从 <root>/<subject>/<modality>/<file> 结构取受试者目录作为身份键。"""
+        parts = Path(ir_path).parts
+        return parts[-3] if len(parts) >= 3 else ""
+
+    def _resolve_sample_seed(self, idx: int) -> Optional[int]:
+        if self.stress_eval and not self.is_train:
+            return self.seed + idx
+        if self.is_train:
+            return self.seed + idx + self._epoch * 100003
+        return None
+
+    def _sample_real_donor(
+        self, py_rng: Any = random, subject_key: str = ""
+    ) -> Optional[np.ndarray]:
+        indices = self._real_by_subject.get(subject_key) or self.real_indices
+        if not indices:
             return None
-        idx = py_rng.choice(self.real_indices)
+        idx = py_rng.choice(indices)
         try:
             return self.reader(self.samples[idx].ir_path)
         except Exception:
@@ -565,10 +639,15 @@ class CASIACeFAIRDataset(Dataset):
         sample = self.samples[idx]
         ir_img = self.reader(sample.ir_path)
 
-        sample_seed = (self.seed + idx) if (self.stress_eval and not self.is_train) else None
+        sample_seed = self._resolve_sample_seed(idx)
         donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
+        subject_key = self._subject_key(sample.ir_path)
         donor_loader = (
-            (lambda: self._sample_real_donor(py_rng=donor_rng))
+            (
+                lambda: self._sample_real_donor(
+                    py_rng=donor_rng, subject_key=subject_key
+                )
+            )
             if ((self.is_train or self.stress_eval) and sample.label == 1)
             else None
         )
@@ -640,15 +719,26 @@ class SyntheticIRCeFADataset(Dataset):
             self.images.append(img)
 
         self.real_indices = [i for i, y in enumerate(self.labels) if y == 0]
+        self._epoch = 0
 
     def __len__(self) -> int:
         return self.num_samples
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def _resolve_sample_seed(self, idx: int) -> Optional[int]:
+        if self.stress_eval and not self.is_train:
+            return self.seed + idx
+        if self.is_train:
+            return self.seed + idx + self._epoch * 100003
+        return None
 
     def __getitem__(self, idx: int):
         img = self.images[idx]
         label = self.labels[idx]
         atk = self.attack_types[idx]
-        sample_seed = (self.seed + idx) if (self.stress_eval and not self.is_train) else None
+        sample_seed = self._resolve_sample_seed(idx)
         donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
         donor_loader = (
             (lambda: self.images[donor_rng.choice(self.real_indices)])

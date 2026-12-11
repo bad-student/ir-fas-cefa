@@ -18,7 +18,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -39,6 +39,38 @@ from ir_fas.dataset import (
     load_cefa_protocol,
 )
 from ir_fas.metrics import compute_iso_metrics
+
+
+def _read_onnx_threshold(onnx_path: str) -> Optional[float]:
+    """读取导出时写入 ONNX 元数据的判决阈值。"""
+    import onnx
+
+    model = onnx.load(onnx_path, load_external_data=False)
+    raw = {p.key: p.value for p in model.metadata_props}.get("decision_threshold")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def _resolve_threshold(
+    threshold: Optional[float], onnx_paths: List[Optional[str]]
+) -> float:
+    """确定固定工作点：显式参数 > ONNX 元数据 > 0.5，不使用被测数据的 EER。"""
+    if threshold is not None:
+        return float(threshold)
+    for path in onnx_paths:
+        if path:
+            value = _read_onnx_threshold(path)
+            if value is not None:
+                return value
+    print(
+        "[Warn] 未指定 --threshold 且 ONNX 未携带 decision_threshold，回退 0.5；"
+        "建议在开发集上校准后显式传入"
+    )
+    return 0.5
 
 
 def _softmax_real_prob(logits: np.ndarray) -> np.ndarray:
@@ -124,7 +156,12 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--onnx-fp32", type=str, default=None)
     parser.add_argument("--onnx-int8", type=str, default=None)
-    parser.add_argument("--threshold", type=float, default=None)
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="固定判决阈值；缺省时读取 ONNX 元数据，最后回退 0.5",
+    )
     parser.add_argument("--input-size", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--num-workers", type=int, default=4)
@@ -170,15 +207,17 @@ def main() -> None:
     )
     reports: Dict[str, object] = {}
     score_cache: Dict[str, np.ndarray] = {}
+    threshold = _resolve_threshold(args.threshold, [args.onnx_int8, args.onnx_fp32])
+    print(f"[Threshold] 固定工作点: {threshold:.4f}")
 
     if args.checkpoint:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, _ = load_trained_model(args.checkpoint, input_size=args.input_size)
+        model, _, _ = load_trained_model(args.checkpoint, input_size=args.input_size)
         deploy_model = model.get_deploy_model().to(device)
         ys, scores, atks = infer_pytorch(deploy_model, loader, device)
         score_cache["pytorch_fp32"] = scores
         m = compute_iso_metrics(
-            ys, scores, threshold=args.threshold, attack_types=atks
+            ys, scores, threshold=threshold, attack_types=atks
         )
         print_report("PyTorch Deploy (FP32)", m)
         reports["pytorch_fp32"] = m
@@ -187,7 +226,7 @@ def main() -> None:
         ys, scores, atks = infer_onnx(args.onnx_fp32, loader)
         score_cache["onnx_fp32"] = scores
         m = compute_iso_metrics(
-            ys, scores, threshold=args.threshold, attack_types=atks
+            ys, scores, threshold=threshold, attack_types=atks
         )
         print_report("ONNX (FP32)", m)
         reports["onnx_fp32"] = m
@@ -196,7 +235,7 @@ def main() -> None:
         ys, scores, atks = infer_onnx(args.onnx_int8, loader)
         score_cache["onnx_int8"] = scores
         m = compute_iso_metrics(
-            ys, scores, threshold=args.threshold, attack_types=atks
+            ys, scores, threshold=threshold, attack_types=atks
         )
         print_report("ONNX (INT8 Quantized)", m)
         reports["onnx_int8"] = m
