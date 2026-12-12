@@ -1,0 +1,81 @@
+{
+  "pytorch_fp32": {
+    "threshold": 0.5,
+    "eer_threshold": 0.5790891647338867,
+    "apcer_max": 0.0,
+    "apcer_overall": 0.0,
+    "bpcer": 0.0,
+    "acer": 0.0,
+    "hter": 0.0,
+    "eer": 0.0,
+    "accuracy": 1.0,
+    "roc_auc": 1.0,
+    "pr_auc": 1.0,
+    "per_attack_apcer": {
+      "unknown": 0.0
+    },
+    "tpr_at_far": {
+      "tpr@far=1e-01": 1.0,
+      "tpr@far=1e-02": 1.0,
+      "tpr@far=1e-03": 1.0,
+      "tpr@far=1e-04": 1.0
+    },
+    "num_samples": 600,
+    "num_real": 300,
+    "num_spoof": 300
+  },
+  "onnx_fp32": {
+    "threshold": 0.5,
+    "eer_threshold": 0.5794750452041626,
+    "apcer_max": 0.0,
+    "apcer_overall": 0.0,
+    "bpcer": 0.0,
+    "acer": 0.0,
+    "hter": 0.0,
+    "eer": 0.0,
+    "accuracy": 1.0,
+    "roc_auc": 1.0,
+    "pr_auc": 1.0,
+    "per_attack_apcer": {
+      "unknown": 0.0
+    },
+    "tpr_at_far": {
+      "tpr@far=1e-01": 1.0,
+      "tpr@far=1e-02": 1.0,
+      "tpr@far=1e-03": 1.0,
+      "tpr@far=1e-04": 1.0
+    },
+    "num_samples": 600,
+    "num_real": 300,
+    "num_spoof": 300
+  },
+  "onnx_int8": {
+    "threshold": 0.5,
+    "eer_threshold": 0.12746655941009521,
+    "apcer_max": 0.0,
+    "apcer_overall": 0.0,
+    "bpcer": 0.0033333333333333335,
+    "acer": 0.0016666666666666668,
+    "hter": 0.0016666666666666668,
+    "eer": 0.0,
+    "accuracy": 0.9983333333333333,
+    "roc_auc": 1.0,
+    "pr_auc": 0.9999999999999999,
+    "per_attack_apcer": {
+      "unknown": 0.0
+    },
+    "tpr_at_far": {
+      "tpr@far=1e-01": 1.0,
+      "tpr@far=1e-02": 1.0,
+      "tpr@far=1e-03": 1.0,
+      "tpr@far=1e-04": 1.0
+    },
+    "num_samples": 600,
+    "num_real": 300,
+    "num_spoof": 300
+  },
+  "fp32_vs_int8_diff": {
+    "mean_abs_prob_diff": 0.0007672931101076349,
+    "max_abs_prob_diff": 0.4520084857940674
+  }
+}
