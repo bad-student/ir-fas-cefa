@@ -1,62 +1,62 @@
-# IR-FAS-CeFA: Edge-Lightweight Single-Modal IR Face Anti-Spoofing
+# IR-FAS-CeFA：面向边缘部署的轻量化单模态红外活体检测
 
-A standalone, cloud-trained, edge-deployable single-modal **Near-Infrared (IR)** face anti-spoofing project built around **CASIA-SURF CeFA**.
+一个围绕 **CASIA-SURF CeFA** 数据集构建的独立项目：在云端训练、可在边缘端部署的单模态**近红外（IR）**人脸活体检测方案。
 
-## Key Features
+## 核心特性
 
-- **Edge-First Architecture (`IRMiniFASNetCDC`)**:
-  - Single-channel IR input (`1×128×128`), eliminating 3-channel RGB overhead.
-  - **Rep-CDC (CVPR 2020 CDCN)**: Illumination-invariant central difference gradient layers during training, algebraically folded into standard `nn.Conv2d` before ONNX export (**zero extra FLOPs**).
-  - **Dual Training-Only Supervision**:
-    - `FTGenerator` (ECCV 2018): 16×16 2D-FFT spectrum supervision for screen & print artifacts.
-    - `PixBiSHead` (CVPR 2019 DeepPixBiS): 16×16 pixel-wise real/spoof mask supervision for cutout masks & half-face attacks.
-  - **Edge Footprint**: ~0.47M deploy params, ~101.8M MACs, ONNX INT8 < 1 MB (~700 KB).
-- **6 Physical Attack Defenses**:
-  1. Electronic screen replay (mobile/iPad/monitor glare & low IR reflectance)
-  2. Flat printed paper (A4 / photo / coated paper)
-  3. Curved / folded paper masks
-  4. Eye/mouth cutout masks exposing real skin
-  5. Half-face splice & partial occlusion (photo covering half-face, sunglasses/mask cover)
-  6. Low-cost 3D plastic / plaster / resin masks
-- **ISO/IEC 30107-3 Evaluation**: APCER (per-attack & max), BPCER, ACER, HTER, EER, ROC-AUC, PR-AUC, and `TPR @ FAR = 1e-2 / 1e-3 / 1e-4`.
+- **边缘优先架构（`IRMiniFASNetCDC`）**：
+  - 单通道 IR 输入（`1×128×128`），省去 3 通道 RGB 的额外开销。
+  - **Rep-CDC（CVPR 2020 CDCN）**：训练阶段使用光照不变的中心差分梯度卷积，导出 ONNX 前代数折叠为标准 `nn.Conv2d`（**零额外 FLOPs**）。
+  - **仅训练期使用的双重辅助监督**：
+    - `FTGenerator`（ECCV 2018）：对 16×16 二维 FFT 频谱做监督，捕捉屏幕与打印伪影。
+    - `PixBiSHead`（CVPR 2019 DeepPixBiS）：输出 16×16 逐像素真/伪掩码监督，针对挖孔面具与半脸攻击。
+  - **边缘端占用**：部署参数量约 0.47M，MACs 约 101.8M，ONNX INT8 < 1 MB（约 700 KB）。
+- **面向 6 类物理攻击的防护**：
+  1. 电子屏幕回放（手机 / iPad / 显示器眩光与低红外反射率）
+  2. 平面打印纸（A4 / 照片纸 / 铜版纸）
+  3. 弯曲 / 折叠纸面具
+  4. 眼部 / 嘴部挖孔面具（露出真实皮肤）
+  5. 半脸拼接与局部遮挡（照片遮住半张脸、墨镜 / 口罩遮挡）
+  6. 低成本 3D 塑料 / 石膏 / 树脂面具
+- **ISO/IEC 30107-3 评测**：APCER（分攻击类型与最大值）、BPCER、ACER、HTER、EER、ROC-AUC、PR-AUC，以及 `TPR @ FAR = 1e-2 / 1e-3 / 1e-4`。
 
-## Project Structure
+## 项目结构
 
 ```text
 ir-fas-cefa/
-├── configs/cefa_ir_default.json     # Default training & synthesis configuration
-├── docs/DESIGN.md                   # Architecture, attack defenses & paper references
+├── configs/cefa_ir_default.json     # 默认训练与数据合成配置
+├── docs/DESIGN.md                   # 架构设计、攻击防护与论文参考
 ├── scripts/
-│   ├── train_cloud.py               # Cloud GPU training (AMP, AdamW, Cosine)
-│   ├── export_onnx_int8.py          # Rep-CDC fold + ONNX export + Dynamic/Static INT8
-│   └── evaluate.py                  # ISO/IEC 30107-3 & 6-attack stress evaluation
+│   ├── train_cloud.py               # 云端 GPU 训练（AMP、AdamW、Cosine）
+│   ├── export_onnx_int8.py          # Rep-CDC 折叠 + ONNX 导出 + 动态/静态 INT8
+│   └── evaluate.py                  # ISO/IEC 30107-3 与 6 类攻击压力评测
 ├── src/ir_fas/
-│   ├── config.py                    # Dataclass config management
-│   ├── model.py                     # RepCDC2d, IRMiniFASNetCDC, FTGenerator, PixBiSHead
-│   ├── dataset.py                   # CASIA-SURF CeFA parser & 6-attack physics synthesis
-│   ├── losses.py                    # Focal-CE + PixBiS BCE + FFT MSE multi-task loss
-│   ├── metrics.py                   # APCER, BPCER, ACER, EER, TPR@FAR
-│   └── inference.py                 # Lightweight edge ONNX predictor
-├── tests/test_ir_fas.py             # Unit & ONNX end-to-end tests
+│   ├── config.py                    # Dataclass 配置管理
+│   ├── model.py                     # RepCDC2d、IRMiniFASNetCDC、FTGenerator、PixBiSHead
+│   ├── dataset.py                   # CASIA-SURF CeFA 解析与 6 类攻击物理合成
+│   ├── losses.py                    # Focal-CE + PixBiS BCE + FFT MSE 多任务损失
+│   ├── metrics.py                   # APCER、BPCER、ACER、EER、TPR@FAR
+│   └── inference.py                 # 轻量级边缘 ONNX 推理器
+├── tests/test_ir_fas.py             # 单元测试与 ONNX 端到端测试
 ├── pyproject.toml
 └── requirements.txt
 ```
 
-## Quick Start
+## 快速开始
 
 ```bash
 pip install -r requirements.txt
 pip install -e . --no-deps
 ```
 
-### 1. Run Unit Tests & Synthetic Smoke Test
+### 1. 运行单元测试与合成数据冒烟测试
 
 ```bash
 python -m unittest discover -s tests -v
 python scripts/train_cloud.py --dry-run --epochs 2 --batch-size 16 --output-dir ./output/dry_run
 ```
 
-### 2. Cloud GPU Training (CASIA-SURF CeFA)
+### 2. 云端 GPU 训练（CASIA-SURF CeFA）
 
 ```bash
 python scripts/train_cloud.py \
@@ -70,7 +70,7 @@ python scripts/train_cloud.py \
 
 `--data-root` 可传数据集总目录（按 `train/dev/test` 前缀自动定位 `phase1/phase2`），也可直接传 `phase1`（同时包含 `train/` 与 `dev/`）；不要对 `4@N_dev_ref.txt` 传 `phase2`（`dev/` 图片实际位于 `phase1/dev/`，`phase2/` 仅含 `test/`）。另外 `4@N_dev_ref.txt` 为视频片段级协议，当前验证与评测默认取每个 `dev/<id>/ir/` 目录下的首帧。
 
-### 3. Export & INT8 Quantize for Edge Deployment
+### 3. 导出与 INT8 量化（边缘部署）
 
 ```bash
 python scripts/export_onnx_int8.py \
@@ -81,9 +81,9 @@ python scripts/export_onnx_int8.py \
   --calib-dir /data/CASIA-SURF-CeFA/ir_calib
 ```
 
-`--calib-dir` 建议自建一个小目录，从不同受试者中挑选 ~200 张 IR 人脸（校准只收 IR 模态，会自动排除 `profile/rgb/depth` 及隐藏文件）；不建议直接指向完整的 CeFA 数据集根目录（全目录含百万级文件扫描很慢，且排序前 200 张仅集中在最前 3 个视频片段中）。
+`--calib-dir` 建议自建一个小目录，从不同受试者中挑选约 200 张 IR 人脸（校准只收 IR 模态，会自动排除 `profile/rgb/depth` 及隐藏文件）；不建议直接指向完整的 CeFA 数据集根目录（全目录含百万级文件扫描很慢，且排序前 200 张仅集中在最前 3 个视频片段中）。
 
-### 4. Evaluate FP32 vs INT8
+### 4. FP32 与 INT8 对比评测
 
 ```bash
 python scripts/evaluate.py \
@@ -98,7 +98,7 @@ python scripts/evaluate.py \
 
 `4@N_test_res.txt` 是官方无标签提交模板，无法在本地计算指标；本地评测使用带标签的 `4@N_dev_ref.txt`。
 
-### 5. Single-Image Edge Inference
+### 5. 单图边缘推理
 
 ```bash
 python -m ir_fas.inference \
