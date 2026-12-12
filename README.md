@@ -29,7 +29,8 @@ ir-fas-cefa/
 ├── scripts/
 │   ├── train_cloud.py               # 云端 GPU 训练（AMP、AdamW、Cosine）
 │   ├── export_onnx_int8.py          # Rep-CDC 折叠 + ONNX 导出 + 动态/静态 INT8
-│   └── evaluate.py                  # ISO/IEC 30107-3 与 6 类攻击压力评测
+│   ├── evaluate.py                  # ISO/IEC 30107-3 与 6 类攻击压力评测（CeFA）
+│   └── evaluate_casia_surf.py       # CASIA-SURF 跨库 IR 评测（纯 ONNX，覆盖 6 类真实挖孔纸面具）
 ├── src/ir_fas/
 │   ├── config.py                    # Dataclass 配置管理
 │   ├── model.py                     # RepCDC2d、IRMiniFASNetCDC、FTGenerator、PixBiSHead
@@ -98,7 +99,26 @@ python scripts/evaluate.py \
 
 `4@N_test_res.txt` 是官方无标签提交模板，无法在本地计算指标；本地评测使用带标签的 `4@N_dev_ref.txt`。
 
-### 5. 单图边缘推理
+### 5. 跨库评测（CASIA-SURF 真实 6 类挖孔 / 弯曲纸攻击）
+
+如需检验模型在跨数据集、真实物理挖孔与弯曲纸面具下的泛化能力，可使用纯 ONNX 评测脚本 [scripts/evaluate_casia_surf.py](scripts/evaluate_casia_surf.py)（**不依赖 PyTorch**，本地 Mac/边缘端直接可跑）：
+
+```bash
+python scripts/evaluate_casia_surf.py \
+  --surf-root /path/to/CASIA_SURF \
+  --onnx-fp32 ./models/ir_cefa_all_fp32.onnx \
+  --onnx-int8 ./models/ir_cefa_all_int8.onnx \
+  --splits test dev train \
+  --protocol-level video \
+  --output-json ./output/ir_cefa_all/casia_surf_eval_report.json
+```
+
+说明：
+- **目录与标签自动适配**：`--surf-root` 传入包含 `Data/` 与 `protocol/` 的 `CASIA_SURF` 根目录即可；脚本会自动按 CASIA-SURF 规范解析标签（`0 = 真人 live, 1 = 假脸 fake`）并将协议中的 `/color` 路径重定向至同帧 `/ir` 红外图。
+- **6 类攻击覆盖**：CASIA-SURF 官方划分中 `Val/Testing` 包含 `01_e_s`（挖眼平面纸）、`02_e_b`（挖眼弯曲纸）、`03_en_s`（挖眼鼻平面纸），`Training` 包含 `04_en_b`（挖眼鼻弯曲纸）、`05_enm_s`（挖眼鼻嘴平面纸）、`06_enm_b`（挖眼鼻嘴弯曲纸）。对纯 CeFA 训练的模型，默认 `--splits test dev train` 可一次性测齐全部 6 类攻击（`video` 级共 3,991 个视频首帧；如已用 CASIA-SURF `Training` 参与联合训练，则只传 `--splits test` 评测未见受试者与未见攻击）。
+- **报告内容**：同时输出**固定阈值（默认读取 ONNX 元数据 `0.50`）**与**理想 EER 阈值**两套指标（`ROC-AUC`、`EER`、`BPCER`、`APCER_all`、`APCER_max`、`ACER`、`HTER`、6 类攻击分项 `APCER`、分数分位数以及 CPU 推理耗时），并保存为 JSON 报告。
+
+### 6. 单图边缘推理
 
 ```bash
 python -m ir_fas.inference \
