@@ -3,12 +3,15 @@
 Usage:
     python scripts/evaluate.py \
         --data-root /data/CASIA-SURF-CeFA \
-        --test-protocol /data/CASIA-SURF-CeFA/protocol/4@1_test_res.txt \
+        --test-protocol /data/CASIA-SURF-CeFA/phase2/4@1_dev_ref.txt \
         --checkpoint ./output/ir_cefa_4_1/checkpoint_best.pth \
         --onnx-fp32 ./models/ir_cefa_fp32.onnx \
         --onnx-int8 ./models/ir_cefa_int8.onnx \
         --stress-eval-6attacks \
         --output-json ./output/ir_cefa_4_1/eval_report.json
+
+    注意：4@N_test_res.txt 是官方无标签提交模板，不能用于本地指标评测；
+    本地评测请使用带标签的 4@N_dev_ref.txt。
 """
 
 from __future__ import annotations

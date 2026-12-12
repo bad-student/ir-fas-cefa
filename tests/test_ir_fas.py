@@ -160,16 +160,26 @@ class TestIRFASProject(unittest.TestCase):
 
             ir_dir = Path(tmp) / "001" / "ir"
             ir_dir.mkdir(parents=True)
+            profile_dir = Path(tmp) / "001" / "profile"
+            profile_dir.mkdir(parents=True)
             cv2.imwrite(str(ir_dir / "real.png"), real_img)
+            cv2.imwrite(str(profile_dir / "real.png"), np.zeros_like(real_img))
+            # profile 存在但无 IR 对应文件：必须跳过，禁止静默回退到可见光图
+            cv2.imwrite(str(profile_dir / "rgb_only.png"), np.zeros_like(real_img))
             cv2.imwrite(str(ir_dir / "replay.png"), spoof_img)
             cv2.imwrite(str(ir_dir / "sample.png"), spoof_img)
             proto = Path(tmp) / "proto.txt"
             proto.write_text(
-                "001/profile/real.png 1\n001/ir/replay.png 0\n001/ir/sample.png 0\n",
+                "001/profile/real.png 1\n"
+                "001/ir/replay.png 0\n"
+                "001/ir/sample.png 0\n"
+                "001/profile/rgb_only.png 1\n",
                 encoding="utf-8",
             )
             samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
             self.assertEqual(len(samples), 3)
+            self.assertTrue(Path(samples[0].ir_path).as_posix().endswith("/001/ir/real.png"))
+            self.assertFalse(any("rgb_only" in s.ir_path for s in samples))
             self.assertEqual(samples[0].label, 0)
             self.assertEqual(samples[0].attack_type, "real")
             self.assertEqual(samples[1].label, 1)
@@ -196,6 +206,186 @@ class TestIRFASProject(unittest.TestCase):
         self.assertAlmostEqual(m["acer"], 0.625, places=6)
         self.assertEqual(m["per_attack_apcer"]["cutout_mask"], 1.0)
         self.assertEqual(m["per_attack_apcer"]["mask_3d"], 0.0)
+
+    def test_redirect_to_ir_covers_all_non_ir_modalities(self):
+        from ir_fas.dataset import _NON_IR_MODALITIES, _redirect_to_ir
+
+        # 目录式 token：路径段改写
+        self.assertEqual(_redirect_to_ir("001/profile/0001.jpg"), "001/ir/0001.jpg")
+        # 文件名后缀改写：集合内每个模态都应命中（单一事实来源回归保障）
+        for m in _NON_IR_MODALITIES:
+            self.assertEqual(
+                _redirect_to_ir(f"001/photo_{m}.jpg"), "001/photo_ir.jpg"
+            )
+        self.assertIsNone(_redirect_to_ir("001/ir/0001.jpg"))
+        self.assertIsNone(_redirect_to_ir("001/0001.jpg"))
+
+    def test_protocol_loader_warns_on_missing_ir(self):
+        import cv2
+        import warnings as warnings_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ir_dir = Path(tmp) / "001" / "ir"
+            ir_dir.mkdir(parents=True)
+            cv2.imwrite(str(ir_dir / "ok.png"), np.zeros((8, 8), dtype=np.uint8))
+            proto = Path(tmp) / "proto.txt"
+            proto.write_text(
+                "001/ir/ok.png 1\n001/profile/missing.png 0\n", encoding="utf-8"
+            )
+            with warnings_mod.catch_warnings(record=True) as caught:
+                warnings_mod.simplefilter("always")
+                samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(len(caught), 1)
+            self.assertIn("未解析到 IR", str(caught[0].message))
+            self.assertIn("001/profile/missing.png", str(caught[0].message))
+
+    def test_split_root_autodetect(self):
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            train_ir = Path(tmp) / "phase1" / "train" / "001" / "ir"
+            train_ir.mkdir(parents=True)
+            (Path(tmp) / "phase1" / "train" / "001" / "profile").mkdir()
+            cv2.imwrite(str(train_ir / "0001.png"), np.zeros((8, 8), dtype=np.uint8))
+            test_ir = Path(tmp) / "phase2" / "test" / "001" / "ir"
+            test_ir.mkdir(parents=True)
+            cv2.imwrite(str(test_ir / "0001.png"), np.zeros((8, 8), dtype=np.uint8))
+            proto = Path(tmp) / "proto.txt"
+            proto.write_text(
+                "train/001/profile/0001.png 1\ntest/001 1\n", encoding="utf-8"
+            )
+            # 传数据集总目录，按 token 前缀自动定位 phase1/phase2
+            samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
+            self.assertEqual(len(samples), 2)
+            self.assertIn("/phase1/train/001/ir/", Path(samples[0].ir_path).as_posix())
+            self.assertIn("/phase2/test/001/ir/", Path(samples[1].ir_path).as_posix())
+
+    def test_unlabeled_protocol_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proto = Path(tmp) / "proto.txt"
+            proto.write_text("test/000001\ntest/000002\n", encoding="utf-8")
+            with self.assertRaises(ValueError) as ctx:
+                load_cefa_protocol(tmp, str(proto))
+            self.assertIn("不含标签列", str(ctx.exception))
+
+    def test_subject_key_groups_cefa_identity(self):
+        self.assertEqual(
+            CASIACeFAIRDataset._subject_key("/x/train/1_186_3_1_4/ir/0001.jpg"),
+            "1_186",
+        )
+        self.assertEqual(
+            CASIACeFAIRDataset._subject_key("/x/train/1_186_1_1_1/ir/0001.jpg"),
+            "1_186",
+        )
+        self.assertEqual(
+            CASIACeFAIRDataset._subject_key("/x/dev/003000/ir/0001.jpg"), "003000"
+        )
+
+    def test_cefa_folder_attack_mapping(self):
+        from ir_fas.dataset import UNKNOWN_ATTACK, infer_attack_type
+
+        self.assertEqual(
+            infer_attack_type("/x/train/1_000_3_1_4/ir/0001.jpg", 1),
+            "replay_screen",
+        )
+        self.assertEqual(
+            infer_attack_type("/x/train/1_000_1_1_1/ir/0001.jpg", 0), "real"
+        )
+        # dev/test 纯数字目录不编码攻击类型，保持 unknown
+        self.assertEqual(
+            infer_attack_type("/x/test/000001/ir/0001.jpg", 1), UNKNOWN_ATTACK
+        )
+        # 未命中的 5 段数字目录不终止扫描，继续向叶方向找真正的 CeFA 目录
+        self.assertEqual(
+            infer_attack_type("/x/2024_01_15_10_30/train/1_000_3_1_4/ir/0001.jpg", 1),
+            "replay_screen",
+        )
+        self.assertEqual(
+            infer_attack_type("/x/2024_01_15_10_30/train/1_000_1_1_1/ir/0001.jpg", 1),
+            UNKNOWN_ATTACK,
+        )
+
+    def test_mixed_protocol_warns_on_unlabeled_lines(self):
+        import warnings as warnings_mod
+
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ir_dir = Path(tmp) / "001" / "ir"
+            ir_dir.mkdir(parents=True)
+            cv2.imwrite(str(ir_dir / "ok.png"), np.zeros((8, 8), dtype=np.uint8))
+            proto = Path(tmp) / "proto.txt"
+            proto.write_text(
+                "001/ir/ok.png 1\n001/ir/ok.png 0\nno_label_line_1\nno_label_line_2\n",
+                encoding="utf-8",
+            )
+            with warnings_mod.catch_warnings(record=True) as caught:
+                warnings_mod.simplefilter("always")
+                samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
+            # 带标签行正确加载，无标签行跳过且发出警告
+            self.assertEqual(len(samples), 2)
+            unlabeled = [
+                w for w in caught if "不含标签列" in str(w.message)
+            ]
+            self.assertEqual(len(unlabeled), 1)
+            self.assertIn("2 行", str(unlabeled[0].message))
+
+    def test_directory_scan_rejects_cefa_layout(self):
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "001" / "profile").mkdir(parents=True)
+            ir_dir = Path(tmp) / "001" / "ir"
+            ir_dir.mkdir()
+            cv2.imwrite(str(ir_dir / "0001.png"), np.zeros((8, 8), dtype=np.uint8))
+            with self.assertRaises(ValueError) as ctx:
+                load_cefa_protocol(tmp)
+            self.assertIn("protocol_file", str(ctx.exception))
+
+    def test_is_ir_modality_path(self):
+        from ir_fas.dataset import is_ir_modality_path
+
+        self.assertTrue(is_ir_modality_path("/x/train/001/ir/0001.jpg"))
+        self.assertFalse(is_ir_modality_path("/x/train/001/profile/0001.jpg"))
+        self.assertFalse(is_ir_modality_path("/x/train/001/depth/0001.jpg"))
+        self.assertFalse(is_ir_modality_path("/x/train/001/photo_profile.jpg"))
+        self.assertTrue(is_ir_modality_path("/x/calib/0001.jpg"))
+        # 祖先目录名恰为 ir 时，内层 profile/depth 仍应被判为非 IR
+        self.assertFalse(is_ir_modality_path("/data/ir/CeFA/001/profile/0001.jpg"))
+        self.assertFalse(is_ir_modality_path("/data/ir/CeFA/001/depth/0001.jpg"))
+        self.assertFalse(is_ir_modality_path("/x/train/001/ir/face_rgb.jpg"))
+        self.assertTrue(is_ir_modality_path("/data/profile_backup/001/ir/0001.jpg"))
+
+    def test_first_image_skips_hidden_appledouble_files(self):
+        import cv2
+
+        from ir_fas.dataset import _first_image_in_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ir_dir = Path(tmp) / "ir"
+            ir_dir.mkdir()
+            (ir_dir / "._0001.jpg").write_bytes(b"appledouble")
+            cv2.imwrite(str(ir_dir / "0001.jpg"), np.zeros((8, 8), dtype=np.uint8))
+            picked = _first_image_in_dir(ir_dir)
+            self.assertIsNotNone(picked)
+            self.assertEqual(picked.name, "0001.jpg")
+
+    def test_missing_ir_with_unlabeled_line_does_not_misdiagnose_template(self):
+        import warnings as warnings_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proto = Path(tmp) / "proto.txt"
+            proto.write_text(
+                "001/profile/missing.png 1\nbad_unlabeled_line\n", encoding="utf-8"
+            )
+            with warnings_mod.catch_warnings(record=True) as caught:
+                warnings_mod.simplefilter("always")
+                samples = load_cefa_protocol(tmp, str(proto), cefa_label_mode="cefa")
+            self.assertEqual(samples, [])
+            msgs = [str(w.message) for w in caught]
+            self.assertTrue(any("未解析到 IR" in m for m in msgs))
+            self.assertTrue(any("不含标签列" in m for m in msgs))
 
     def test_attack_type_matches_ancestor_dirs_but_not_temp_prefix(self):
         from ir_fas.dataset import UNKNOWN_ATTACK, infer_attack_type

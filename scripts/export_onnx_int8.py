@@ -25,7 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ir_fas.dataset import read_ir_grayscale
+from ir_fas.dataset import is_ir_modality_path, read_ir_grayscale
 from ir_fas.model import IRMiniFASNetCDC, build_ir_minifas_cdc, summarize_edge_budget
 
 
@@ -149,7 +149,15 @@ def _collect_calibration_arrays(
         import cv2
 
         exts = {".jpg", ".jpeg", ".png", ".bmp"}
-        paths = [p for p in sorted(Path(calib_dir).rglob("*")) if p.suffix.lower() in exts]
+        # 只收 IR 模态图片：跳过隐藏文件（如 macOS ._ 副本）并排除 profile/rgb/depth
+        paths = [
+            p
+            for p in sorted(Path(calib_dir).rglob("*"))
+            if p.is_file()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in exts
+            and is_ir_modality_path(str(p))
+        ]
         for p in paths[:max_samples]:
             img = read_ir_grayscale(str(p))
             img = cv2.resize(img, (input_size, input_size), interpolation=cv2.INTER_AREA)
@@ -157,7 +165,8 @@ def _collect_calibration_arrays(
             arrays.append(arr)
     if not arrays:
         raise ValueError(
-            "静态量化需要真实校准图片：--calib-dir 不存在或目录内没有 jpg/png/bmp 图片"
+            "静态量化需要真实 IR 校准图片：--calib-dir 不存在，或目录内没有 "
+            "IR 模态的 jpg/png/bmp（profile/rgb/depth 会被排除）"
         )
     return arrays
 

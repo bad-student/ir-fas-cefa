@@ -62,11 +62,13 @@ python scripts/train_cloud.py --dry-run --epochs 2 --batch-size 16 --output-dir 
 python scripts/train_cloud.py \
   --config configs/cefa_ir_default.json \
   --data-root /data/CASIA-SURF-CeFA \
-  --train-protocol /data/CASIA-SURF-CeFA/protocol/4@1_train.txt \
-  --val-protocol /data/CASIA-SURF-CeFA/protocol/4@1_dev_ref.txt \
+  --train-protocol /data/CASIA-SURF-CeFA/phase1/4@1_train.txt \
+  --val-protocol /data/CASIA-SURF-CeFA/phase2/4@1_dev_ref.txt \
   --output-dir ./output/ir_cefa_4_1 \
   --amp --balanced-sampler
 ```
+
+`--data-root` 可传数据集总目录（按 `train/dev/test` 前缀自动定位 `phase1/phase2`），也可直接传 `phase1`（同时包含 `train/` 与 `dev/`）；不要对 `4@N_dev_ref.txt` 传 `phase2`（`dev/` 图片实际位于 `phase1/dev/`，`phase2/` 仅含 `test/`）。另外 `4@N_dev_ref.txt` 为视频片段级协议，当前验证与评测默认取每个 `dev/<id>/ir/` 目录下的首帧。
 
 ### 3. Export & INT8 Quantize for Edge Deployment
 
@@ -79,18 +81,22 @@ python scripts/export_onnx_int8.py \
   --calib-dir /data/CASIA-SURF-CeFA/ir_calib
 ```
 
+`--calib-dir` 建议自建一个小目录，从不同受试者中挑选 ~200 张 IR 人脸（校准只收 IR 模态，会自动排除 `profile/rgb/depth` 及隐藏文件）；不建议直接指向完整的 CeFA 数据集根目录（全目录含百万级文件扫描很慢，且排序前 200 张仅集中在最前 3 个视频片段中）。
+
 ### 4. Evaluate FP32 vs INT8
 
 ```bash
 python scripts/evaluate.py \
   --data-root /data/CASIA-SURF-CeFA \
-  --test-protocol /data/CASIA-SURF-CeFA/protocol/4@1_test_res.txt \
+  --test-protocol /data/CASIA-SURF-CeFA/phase2/4@1_dev_ref.txt \
   --checkpoint ./output/ir_cefa_4_1/checkpoint_best.pth \
   --onnx-fp32 ./models/ir_cefa_fp32.onnx \
   --onnx-int8 ./models/ir_cefa_int8.onnx \
   --stress-eval-6attacks \
   --output-json ./output/ir_cefa_4_1/eval_report.json
 ```
+
+`4@N_test_res.txt` 是官方无标签提交模板，无法在本地计算指标；本地评测使用带标签的 `4@N_dev_ref.txt`。
 
 ### 5. Single-Image Edge Inference
 

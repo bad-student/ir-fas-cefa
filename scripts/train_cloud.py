@@ -4,9 +4,13 @@ Example (Cloud GPU):
     python scripts/train_cloud.py \
         --config configs/cefa_ir_default.json \
         --data-root /data/CASIA-SURF-CeFA \
-        --train-protocol /data/CASIA-SURF-CeFA/protocol/4@1_train.txt \
-        --val-protocol /data/CASIA-SURF-CeFA/protocol/4@1_dev_ref.txt \
+        --train-protocol /data/CASIA-SURF-CeFA/phase1/4@1_train.txt \
+        --val-protocol /data/CASIA-SURF-CeFA/phase2/4@1_dev_ref.txt \
         --output-dir ./output/ir_cefa_4_1 --amp --balanced-sampler
+
+    --data-root 可传数据集总目录（按 train/dev/test 前缀自动定位 phase1/phase2），
+    也可直接传 phase1（同时包含 train/ 与 dev/）；不要对 4@N_dev_ref.txt 传 phase2
+    （虽然该文件位于 phase2/ 下，但其 dev/ 图片实际存放在 phase1/dev/）。
 
 Dry-run smoke test (no dataset required):
     python scripts/train_cloud.py --dry-run --epochs 2 --batch-size 16 --output-dir ./output/dry_run

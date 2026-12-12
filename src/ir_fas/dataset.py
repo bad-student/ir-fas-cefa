@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import random
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -27,12 +28,34 @@ ATTACK_CATEGORIES = (
 # 协议与路径都无法判定攻击类别时使用，避免把未知攻击误标为某一已知物理类型
 UNKNOWN_ATTACK = "unknown"
 
+# CeFA 样本目录形如 <ethnicity>_<subject>_<seq>_<env>_<attack>。
+# 已知攻击后缀 3_1_4 对应 2D 屏幕/视频回放（IR 帧可见屏幕点阵/摩尔纹）；
+# 若官方标注不同，只需调整这张表。
+_CEFA_SPOOF_SUFFIX_TO_ATTACK = {
+    "3_1_4": "replay_screen",
+}
+
 
 @dataclass
 class CeFASample:
     ir_path: str
     label: int  # Internal convention: 0 = Real, 1 = Spoof
     attack_type: str = "real"
+
+
+def _cefa_folder_attack(path_str: str) -> Optional[str]:
+    """从 CeFA 样本目录名解析攻击类型（仅对形如 1_186_3_1_4 的目录生效）。
+
+    从叶向根扫描所有 5 段全数字的路径部分；某部分后缀不在映射表时继续
+    向前找，而不是提前终止。
+    """
+    for part in reversed(path_str.replace("\\", "/").split("/")):
+        tokens = part.split("_")
+        if len(tokens) == 5 and all(t.isdigit() for t in tokens):
+            atk = _CEFA_SPOOF_SUFFIX_TO_ATTACK.get("_".join(tokens[2:]))
+            if atk is not None:
+                return atk
+    return None
 
 
 def infer_attack_type(
@@ -49,6 +72,10 @@ def infer_attack_type(
         for cat in ATTACK_CATEGORIES:
             if cat in low:
                 return cat
+
+    cefa_atk = _cefa_folder_attack(path_str)
+    if cefa_atk:
+        return cefa_atk
 
     # 匹配文件名及其上溯 3 级目录：既覆盖受试者目录层级上的类型编码，
     # 又排除绝对路径前缀中的无关词（如 macOS 临时目录 /var/folders 中的 "fold"）
@@ -71,64 +98,135 @@ def infer_attack_type(
     return UNKNOWN_ATTACK
 
 
-def _resolve_ir_path(root_dir: Path, raw_token: str) -> Optional[Path]:
-    """Resolve an IR image path from a CeFA protocol token or sample folder."""
-    candidate = root_dir / raw_token
-    if candidate.is_file():
-        return candidate
+_IR_IMAGE_NAMES = ("ir.jpg", "ir.png", "ir.bmp")
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
+_NON_IR_MODALITIES = {"profile", "rgb", "color", "depth"}
+# 文件名后缀改写正则由模态集合动态构造，保持单一事实来源，避免两处编码漂移
+_IR_SUFFIX_RE = re.compile(
+    r"_(" + "|".join(re.escape(m) for m in _NON_IR_MODALITIES) + r")$",
+    re.IGNORECASE,
+)
 
-    token_norm = raw_token.replace("\\", "/")
-    alt_candidates: List[Path] = []
-    for src_mod in (
-        "/profile/",
-        "/rgb/",
-        "/color/",
-        "/depth/",
-        "_rgb",
-        "_color",
-        "_depth",
-    ):
-        if src_mod in token_norm:
-            rep = "_ir" if src_mod.startswith("_") else "/ir/"
-            alt_candidates.append(root_dir / token_norm.replace(src_mod, rep))
 
-    for prefix in ("profile/", "rgb/", "color/", "depth/"):
-        if token_norm.startswith(prefix):
-            alt_candidates.append(root_dir / ("ir/" + token_norm[len(prefix) :]))
+def _first_image_in_dir(directory: Path) -> Optional[Path]:
+    imgs = sorted(
+        p
+        for p in directory.iterdir()
+        if p.is_file()
+        and not p.name.startswith(".")
+        and p.suffix.lower() in _IMAGE_EXTS
+    )
+    return imgs[0] if imgs else None
 
-    for suffix in ("/profile", "/rgb", "/color", "/depth"):
-        if token_norm.endswith(suffix):
-            alt_candidates.append(root_dir / (token_norm[: -len(suffix)] + "/ir"))
 
-    for alt in alt_candidates:
-        if alt.is_file():
-            return alt
-        if alt.is_dir():
-            for sub in ("ir.jpg", "ir.png", "ir.bmp"):
-                if (alt / sub).is_file():
-                    return alt / sub
-            imgs = sorted(
-                p
-                for p in alt.iterdir()
-                if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")
-            )
-            if imgs:
-                return imgs[0]
-
-    if candidate.is_dir():
-        for sub in ("ir.jpg", "ir.png", "ir.bmp"):
-            if (candidate / sub).is_file():
-                return candidate / sub
-        ir_dir = candidate / "ir"
-        if ir_dir.is_dir():
-            imgs = sorted(
-                p
-                for p in ir_dir.iterdir()
-                if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp")
-            )
-            if imgs:
-                return imgs[0]
+def _as_ir_sample(path: Path) -> Optional[Path]:
+    """Return the IR image file for a token path (either a file or a sample folder)."""
+    if path.is_file():
+        return path
+    if not path.is_dir():
+        return None
+    if path.name.lower() == "ir":
+        return _first_image_in_dir(path)
+    for name in _IR_IMAGE_NAMES:
+        candidate = path / name
+        if candidate.is_file():
+            return candidate
+    ir_dir = path / "ir"
+    if ir_dir.is_dir():
+        return _first_image_in_dir(ir_dir)
     return None
+
+
+def _redirect_to_ir(token: str) -> Optional[str]:
+    """Rewrite a profile/rgb/color/depth token to its IR counterpart.
+
+    返回 None 表示 token 本身没有非 IR 模态标记，无需改写。
+    """
+    parts = token.split("/")
+    rewritten: List[str] = []
+    changed = False
+    for idx, part in enumerate(parts):
+        low = part.lower()
+        if low in _NON_IR_MODALITIES:
+            rewritten.append("ir")
+            changed = True
+            continue
+        if idx == len(parts) - 1:
+            stem, dot, ext = part.rpartition(".")
+            if dot:
+                new_stem, n_sub = _IR_SUFFIX_RE.subn("_ir", stem)
+                if n_sub:
+                    rewritten.append(new_stem + dot + ext)
+                    changed = True
+                    continue
+        rewritten.append(part)
+    return "/".join(rewritten) if changed else None
+
+
+def _resolve_ir_path(root_dir: Path, raw_token: str) -> Optional[Path]:
+    """Resolve an IR image path from a CeFA protocol token or sample folder.
+
+    协议 token 指向 profile/rgb/color/depth 时只接受改写后的 IR 文件；
+    IR 缺失即返回 None，绝不回退到可见光或深度图。
+    """
+    token = raw_token.replace("\\", "/")
+    ir_token = _redirect_to_ir(token)
+    if ir_token is not None:
+        return _as_ir_sample(root_dir / ir_token)
+    return _as_ir_sample(root_dir / token)
+
+
+_SPLIT_PHASE = {"train": "phase1", "dev": "phase1", "test": "phase2"}
+
+
+def _resolve_split_root(root: Path, token: str) -> Path:
+    """按协议 token 的 train/dev/test 前缀自动定位 phase1/phase2 数据根。
+
+    根目录本身是 phase1/phase2 时保持原样；根目录是数据集总目录时自动切换。
+    """
+    head = token.replace("\\", "/").split("/", 1)[0].lower()
+    phase = _SPLIT_PHASE.get(head)
+    if phase is not None:
+        candidate = root / phase
+        if candidate.is_dir():
+            return candidate
+    return root
+
+
+def is_ir_modality_path(path: str) -> bool:
+    """判断路径是否属于 IR 模态，供校准图筛选等复用。
+
+    先检查文件名后缀，再从离文件最近的父目录向上扫描模态目录，
+    避免祖先目录名恰为 ``ir``（如 ``/data/ir/CASIA-CeFA/.../profile/0001.jpg``）
+    时误将非 IR 模态文件放行。
+    """
+    p = Path(path)
+    if _IR_SUFFIX_RE.search(p.stem) is not None:
+        return False
+    for part in reversed(p.parts[:-1]):
+        low = part.lower()
+        if low == "ir":
+            return True
+        if low in _NON_IR_MODALITIES:
+            return False
+    return True
+
+
+def _looks_like_cefa_layout(root: Path, max_depth: int = 4) -> bool:
+    """检测无协议扫描时的 CeFA 目录布局（样本目录下含 profile 等模态子目录）。"""
+
+    def _scan(directory: Path, depth: int) -> bool:
+        try:
+            entries = [e for e in os.scandir(directory) if e.is_dir()]
+        except OSError:
+            return False
+        if any(e.name.lower() in _NON_IR_MODALITIES for e in entries):
+            return True
+        if depth >= max_depth:
+            return False
+        return any(_scan(Path(e.path), depth + 1) for e in entries)
+
+    return _scan(root, 1)
 
 
 def load_cefa_protocol(
@@ -152,6 +250,8 @@ def load_cefa_protocol(
     samples: List[CeFASample] = []
 
     if protocol_file is not None and os.path.isfile(protocol_file):
+        skipped_tokens: List[str] = []
+        unlabeled_lines = 0
         with open(protocol_file, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -159,6 +259,7 @@ def load_cefa_protocol(
                     continue
                 parts = line.replace(",", " ").split()
                 if len(parts) < 2:
+                    unlabeled_lines += 1
                     continue
 
                 explicit_atk: Optional[str] = None
@@ -170,6 +271,7 @@ def load_cefa_protocol(
                     explicit_atk = parts[-1]
                     path_tokens = parts[:-2]
                 else:
+                    unlabeled_lines += 1
                     continue
 
                 if cefa_label_mode == "cefa":
@@ -180,28 +282,67 @@ def load_cefa_protocol(
                 ir_path: Optional[Path] = None
                 for tok in reversed(path_tokens):
                     if "ir" in tok.lower():
-                        ir_path = _resolve_ir_path(root, tok)
+                        ir_path = _resolve_ir_path(
+                            _resolve_split_root(root, tok), tok
+                        )
                         if ir_path is not None:
                             break
                 if ir_path is None:
                     for tok in reversed(path_tokens):
-                        ir_path = _resolve_ir_path(root, tok)
+                        ir_path = _resolve_ir_path(
+                            _resolve_split_root(root, tok), tok
+                        )
                         if ir_path is not None:
                             break
 
                 if ir_path is None:
+                    skipped_tokens.append("/".join(path_tokens))
                     continue
 
                 atk = infer_attack_type(str(ir_path), label, explicit_atk)
                 samples.append(CeFASample(str(ir_path), label, atk))
+
+        if not samples and unlabeled_lines and not skipped_tokens:
+            raise ValueError(
+                f"协议文件 {protocol_file} 的 {unlabeled_lines} 行均不含标签列，"
+                "疑似提交模板（test_res/dev_res）；评测需要带标签的协议，"
+                "请使用 4@N_dev_ref.txt 或 4@N_train.txt"
+            )
+
+        if unlabeled_lines:
+            warnings.warn(
+                f"协议文件 {protocol_file} 有 {unlabeled_lines} 行不含标签列被跳过；"
+                "若为官方提交模板请改用带标签协议",
+                stacklevel=2,
+            )
+
+        if skipped_tokens:
+            warnings.warn(
+                f"{len(skipped_tokens)}/{len(skipped_tokens) + len(samples)} 条有标签"
+                f"协议样本未解析到 IR 文件被跳过，示例: {skipped_tokens[:3]}；"
+                "请检查数据根目录与 ir/ 目录完整性",
+                stacklevel=2,
+            )
         return samples
+
+    if _looks_like_cefa_layout(root):
+        raise ValueError(
+            "检测到 CeFA 目录布局（样本目录下含 profile/rgb/depth 模态），"
+            "无协议扫描拿不到 live/spoof 标签，会把所有样本误标为 spoof；"
+            "请显式传入 protocol_file"
+        )
 
     img_exts = {".jpg", ".jpeg", ".png", ".bmp"}
     for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in img_exts:
+        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() not in img_exts:
             continue
         rel = str(p.relative_to(root)).lower()
-        if any(m in rel for m in ("/profile/", "/rgb/", "/depth/")) and "/ir/" not in rel:
+        rel_parts = [part for part in Path(rel).parts]
+        if "ir" not in rel_parts and any(
+            part in _NON_IR_MODALITIES for part in rel_parts
+        ):
+            continue
+        if "ir" not in rel_parts and _IR_SUFFIX_RE.search(Path(rel).stem):
             continue
         tokens = set(re.split(r"[/\\_\-.]+", rel))
         is_real = bool(
@@ -617,9 +758,20 @@ class CASIACeFAIRDataset(Dataset):
 
     @staticmethod
     def _subject_key(ir_path: str) -> str:
-        """从 <root>/<subject>/<modality>/<file> 结构取受试者目录作为身份键。"""
+        """取受试者身份键。
+
+        CeFA 目录形如 ``1_186_3_1_4``（种族_受试者_...），同一受试者的
+        real/spoof 目录仅后三段不同，因此身份键取前两段；dev/test 的纯数字
+        目录（如 ``003000``）保持原样。
+        """
         parts = Path(ir_path).parts
-        return parts[-3] if len(parts) >= 3 else ""
+        if len(parts) < 3:
+            return ""
+        folder = parts[-3]
+        tokens = folder.split("_")
+        if len(tokens) >= 2 and tokens[0].isdigit() and tokens[1].isdigit():
+            return "_".join(tokens[:2])
+        return folder
 
     def _resolve_sample_seed(self, idx: int) -> Optional[int]:
         if self.stress_eval and not self.is_train:
