@@ -13,8 +13,8 @@
 Usage (选模验证，评测现有 ONNX 模型):
     python scripts/evaluate_protocol.py \
         --mode val \
-        --cefa-root /Volumes/HaifengSSD/ml_project/CASIA_CeFA \
-        --surf-root /Volumes/HaifengSSD/ml_project/CASIA_SURF \
+        --cefa-root ./datasets/CASIA_CeFA \
+        --surf-root ./datasets/CASIA_SURF \
         --onnx-fp32 ./models/ir_cefa_all_fp32.onnx \
         --onnx-int8 ./models/ir_cefa_all_int8.onnx \
         --output-json ./output/eval_val_baseline.json
@@ -23,7 +23,7 @@ Usage (最终一次性测试，仅在所有实验定型后运行一次):
     python scripts/evaluate_protocol.py \
         --mode final-test \
         --confirm-final-test \
-        --surf-root /Volumes/HaifengSSD/ml_project/CASIA_SURF \
+        --surf-root ./datasets/CASIA_SURF \
         --onnx-fp32 ./models/final_fp32.onnx \
         --onnx-int8 ./models/final_int8.onnx \
         --output-json ./output/eval_final_test.json
@@ -327,7 +327,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cefa-root",
         type=str,
-        default="/Volumes/HaifengSSD/ml_project/CASIA_CeFA",
+        default="./datasets/CASIA_CeFA",
         help="CASIA_CeFA 根目录路径",
     )
     parser.add_argument(
@@ -356,7 +356,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--surf-root",
         type=str,
-        default="/Volumes/HaifengSSD/ml_project/CASIA_SURF",
+        default="./datasets/CASIA_SURF",
         help="CASIA_SURF 根目录路径",
     )
     parser.add_argument(

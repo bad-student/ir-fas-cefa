@@ -11,7 +11,7 @@ print/cutout/curved paper mask attack types:
 
 Usage:
     python scripts/evaluate_casia_surf.py \
-        --surf-root /Volumes/HaifengSSD/ml_project/CASIA_SURF \
+        --surf-root ./datasets/CASIA_SURF \
         --onnx-fp32 ./models/ir_cefa_all_fp32.onnx \
         --onnx-int8 ./models/ir_cefa_all_int8.onnx \
         --splits test dev train \
