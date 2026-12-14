@@ -10,15 +10,28 @@ import torch.nn.functional as F
 
 
 class FocalCrossEntropyLoss(nn.Module):
-    """Cross-entropy with focal modulation and label smoothing."""
+    """Cross-entropy with optional focal modulation OR label smoothing (mutually exclusive).
+
+    Note:
+        Combining focal weighting `(1 - pt)^gamma` with `label_smoothing > 0`
+        breaks label smoothing: as `pt -> 1`, the focal weight drives the entire
+        loss to 0 and pushes logits toward infinity. Therefore `gamma > 0` and
+        `label_smoothing > 0` are disallowed simultaneously.
+    """
 
     def __init__(
         self,
-        gamma: float = 1.5,
+        gamma: float = 0.0,
         label_smoothing: float = 0.05,
         class_weights: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
+        if gamma > 0.0 and label_smoothing > 0.0:
+            raise ValueError(
+                f"focal_gamma ({gamma}) and label_smoothing ({label_smoothing}) "
+                "cannot both be > 0: focal modulation suppresses label smoothing "
+                "and causes logit saturation. Set one of them to 0.0."
+            )
         self.gamma = gamma
         self.label_smoothing = label_smoothing
         if class_weights is not None:
@@ -50,7 +63,7 @@ class IRMultiTaskLoss(nn.Module):
         lambda_cls: float = 1.0,
         lambda_pix: float = 0.5,
         lambda_ft: float = 0.3,
-        focal_gamma: float = 1.5,
+        focal_gamma: float = 0.0,
         label_smoothing: float = 0.05,
         class_weights: Optional[torch.Tensor] = None,
     ) -> None:

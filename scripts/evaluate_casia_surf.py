@@ -222,6 +222,56 @@ def compute_threshold_metrics(
     }
 
 
+def _compute_apcer_at_bpcers_numpy(
+    labels: np.ndarray,
+    real_scores: np.ndarray,
+    attack_types: Sequence[str],
+    target_bpcers: Sequence[float] = (0.01, 0.05, 0.10),
+) -> Dict[str, Dict[str, object]]:
+    """Pure-NumPy APCER at fixed BPCER (keeps this script free of sklearn/torch)."""
+    bona_mask = labels == 0
+    spoof_mask = labels == 1
+    out: Dict[str, Dict[str, object]] = {}
+    if not np.any(bona_mask) or not np.any(spoof_mask):
+        for b in target_bpcers:
+            out[f"bpcer={b:.2f}"] = {
+                "target_bpcer": float(b),
+                "actual_bpcer": 0.0,
+                "threshold": 0.5,
+                "apcer_overall": 0.0,
+                "apcer_max": 0.0,
+                "per_attack_apcer": {},
+            }
+        return out
+
+    real_sorted = np.sort(real_scores[bona_mask])
+    n_real = len(real_sorted)
+    atk_arr = np.asarray(attack_types)
+    unique_atks = sorted(a for a in set(attack_types) if a != "real")
+
+    for b in target_bpcers:
+        k = max(0, min(int(np.floor(float(b) * n_real)), n_real - 1))
+        thr = float(real_sorted[k])
+        pred_real = real_scores >= thr
+        actual_bpcer = float(np.mean(~pred_real[bona_mask]))
+        apcer_all = float(np.mean(pred_real[spoof_mask]))
+        per_atk: Dict[str, float] = {}
+        for atk in unique_atks:
+            m = spoof_mask & (atk_arr == atk)
+            if np.any(m):
+                per_atk[atk] = float(np.mean(pred_real[m]))
+        apcer_max = max(per_atk.values()) if per_atk else apcer_all
+        out[f"bpcer={b:.2f}"] = {
+            "target_bpcer": float(b),
+            "actual_bpcer": actual_bpcer,
+            "threshold": thr,
+            "apcer_overall": apcer_all,
+            "apcer_max": apcer_max,
+            "per_attack_apcer": per_atk,
+        }
+    return out
+
+
 def evaluate_onnx_model(
     name: str,
     onnx_path: str,
@@ -251,6 +301,9 @@ def evaluate_onnx_model(
     auc, eer, eer_thr = compute_roc_auc_and_eer(labels, scores)
     fixed_m = compute_threshold_metrics(labels, scores, atks, predictor.threshold)
     eer_m = compute_threshold_metrics(labels, scores, atks, eer_thr)
+    apcer_at_bpcer = _compute_apcer_at_bpcers_numpy(
+        labels, scores, atks, target_bpcers=(0.01, 0.05, 0.10)
+    )
 
     real_s = scores[labels == 0]
     spoof_s = scores[labels == 1]
@@ -275,6 +328,13 @@ def evaluate_onnx_model(
         print(
             f"Spoof prob quantiles: p10={np.percentile(spoof_s, 10):.4f}, "
             f"med={np.median(spoof_s):.4f}, p90={np.percentile(spoof_s, 90):.4f}"
+        )
+
+    print("\n  [APCER at Fixed BPCER]")
+    for key, info in apcer_at_bpcer.items():
+        print(
+            f"    - {key} (actual={info['actual_bpcer']*100:5.2f}%, thr={info['threshold']:.6f}): "
+            f"APCER_all={info['apcer_overall']*100:6.2f}% | APCER_max={info['apcer_max']*100:6.2f}%"
         )
 
     for tag, m in [("Fixed Threshold", fixed_m), ("EER-Opt Threshold", eer_m)]:
@@ -321,6 +381,7 @@ def evaluate_onnx_model(
                 else {}
             ),
         },
+        "apcer_at_bpcer": apcer_at_bpcer,
         "fixed_threshold_metrics": fixed_m,
         "eer_threshold_metrics": eer_m,
     }

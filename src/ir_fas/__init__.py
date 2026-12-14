@@ -15,9 +15,11 @@ __version__ = "0.1.0"
 
 _LAZY_ATTRS: Dict[str, str] = {
     "ATTACK_CATEGORIES": "ir_fas.dataset",
+    "SURF_ATTACK_DESC": "ir_fas.dataset",
     "UNKNOWN_ATTACK": "ir_fas.dataset",
     "CeFASample": "ir_fas.dataset",
     "load_cefa_protocol": "ir_fas.dataset",
+    "load_casia_surf_protocol": "ir_fas.dataset",
     "read_ir_grayscale": "ir_fas.dataset",
     "generate_ir_ft": "ir_fas.dataset",
     "IRSpoofAugmentor": "ir_fas.dataset",
@@ -36,7 +38,9 @@ _LAZY_ATTRS: Dict[str, str] = {
     "find_eer_threshold": "ir_fas.metrics",
     "compute_per_attack_apcer": "ir_fas.metrics",
     "compute_tpr_at_fars": "ir_fas.metrics",
+    "compute_apcer_at_bpcers": "ir_fas.metrics",
     "compute_iso_metrics": "ir_fas.metrics",
+    "fit_temperature_scaling": "ir_fas.metrics",
 }
 
 __all__ = [

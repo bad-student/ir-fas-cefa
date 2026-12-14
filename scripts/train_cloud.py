@@ -27,7 +27,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -44,10 +44,11 @@ from ir_fas.dataset import (
     CASIACeFAIRDataset,
     IRSpoofAugmentor,
     SyntheticIRCeFADataset,
+    load_casia_surf_protocol,
     load_cefa_protocol,
 )
 from ir_fas.losses import IRMultiTaskLoss
-from ir_fas.metrics import compute_iso_metrics
+from ir_fas.metrics import compute_iso_metrics, fit_temperature_scaling
 from ir_fas.model import build_ir_minifas_cdc, summarize_edge_budget
 
 
@@ -72,6 +73,56 @@ def build_balanced_sampler(labels: List[int]) -> WeightedRandomSampler:
     return WeightedRandomSampler(
         weights=sample_weights, num_samples=len(sample_weights), replacement=True
     )
+
+
+def compute_selection_score(
+    val_metrics: Dict[str, object],
+    cross_metrics: Optional[Dict[str, object]],
+    select_metric: str,
+) -> Tuple[float, str]:
+    """Compute scalar model-selection score (higher is better) and description."""
+    if cross_metrics is not None and select_metric.startswith("cross_"):
+        c_auc = float(cross_metrics["roc_auc"])
+        bp5 = cross_metrics["apcer_at_bpcer"]["bpcer=0.05"]
+        c_apcer5 = float(bp5["apcer_overall"])
+        if select_metric == "cross_auc":
+            return c_auc, f"cross_auc={c_auc:.4f}"
+        if select_metric == "cross_apcer_at_bpcer5":
+            score = 1.0 - c_apcer5
+            return score, f"1-cross_apcer@bpcer5%={score:.4f} (apcer={c_apcer5*100:.2f}%)"
+        # Default cross_composite: equal weight on cross-dataset ROC-AUC and (1 - APCER@BPCER=5%)
+        score = 0.5 * c_auc + 0.5 * (1.0 - c_apcer5)
+        return (
+            score,
+            f"cross_composite={score:.4f} (AUC={c_auc:.4f}, APCER@BPCER5%={c_apcer5*100:.2f}%)",
+        )
+
+    v_auc = float(val_metrics["roc_auc"])
+    v_bp5 = float(val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"])
+    score = 0.5 * v_auc + 0.5 * (1.0 - v_bp5)
+    return (
+        score,
+        f"val_composite={score:.4f} (AUC={v_auc:.4f}, APCER@BPCER5%={v_bp5*100:.2f}%)",
+    )
+
+
+def collect_logits(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    model.eval()
+    all_logits: List[np.ndarray] = []
+    all_labels: List[int] = []
+    all_attacks: List[str] = []
+    with torch.no_grad():
+        for ir_img, _, _, labels, atk_types in loader:
+            ir_img = ir_img.to(device, non_blocking=True)
+            logits = model(ir_img).cpu().numpy()
+            all_logits.append(logits)
+            all_labels.extend(labels.numpy().tolist())
+            all_attacks.extend(list(atk_types))
+    return np.concatenate(all_logits, axis=0), np.asarray(all_labels), all_attacks
 
 
 def evaluate_epoch(
@@ -125,6 +176,7 @@ def train(args: argparse.Namespace) -> None:
         "decision_threshold",
         "p_cutout",
         "p_partial",
+        "p_real_occlusion",
         "p_replay_glare",
         "p_curved_shade",
         "p_print_artifacts",
@@ -163,10 +215,14 @@ def train(args: argparse.Namespace) -> None:
             seed=cfg.seed + 1,
         )
         train_sampler = None
+        cross_val_loader = None
     else:
         assert args.data_root is not None, "--data-root is required unless --dry-run is set"
         train_samples = load_cefa_protocol(
-            args.data_root, args.train_protocol, cefa_label_mode=cfg.label_mode
+            args.data_root,
+            args.train_protocol,
+            cefa_label_mode=cfg.label_mode,
+            frames_per_video=args.train_frames_per_video,
         )
         assert len(train_samples) > 0, f"No training samples found in {args.data_root}"
 
@@ -175,6 +231,7 @@ def train(args: argparse.Namespace) -> None:
                 args.val_root or args.data_root,
                 args.val_protocol,
                 cefa_label_mode=cfg.label_mode,
+                frames_per_video=args.val_frames_per_video,
             )
             assert len(val_samples) > 0, "No validation samples found"
         else:
@@ -190,7 +247,7 @@ def train(args: argparse.Namespace) -> None:
             f"(Real={sum(s.label == 0 for s in train_samples)}, Spoof={sum(s.label == 1 for s in train_samples)})"
         )
         print(
-            f"[Data] Val:   {len(val_samples)} "
+            f"[Data] In-Domain Val (CeFA, {args.val_frames_per_video} frames/video): {len(val_samples)} "
             f"(Real={sum(s.label == 0 for s in val_samples)}, Spoof={sum(s.label == 1 for s in val_samples)})"
         )
 
@@ -199,6 +256,7 @@ def train(args: argparse.Namespace) -> None:
             mask_size=cfg.mask_size,
             p_cutout=cfg.p_cutout,
             p_partial=cfg.p_partial,
+            p_real_occlusion=cfg.p_real_occlusion,
             p_replay_glare=cfg.p_replay_glare,
             p_curved_shade=cfg.p_curved_shade,
             p_print_artifacts=cfg.p_print_artifacts,
@@ -224,6 +282,37 @@ def train(args: argparse.Namespace) -> None:
             if args.balanced_sampler
             else None
         )
+
+        cross_val_loader = None
+        if args.cross_val_surf_root:
+            # 严格只允许使用 CASIA-SURF Training (04/05/06 攻击) 做跨库选模，
+            # 保留 CASIA-SURF Val/Test (01/02/03 攻击) 作为最终一次性测试集。
+            cross_samples = load_casia_surf_protocol(
+                surf_root=args.cross_val_surf_root,
+                splits=("train",),
+                protocol_level="video",
+                frames_per_video=args.cross_val_frames_per_video,
+            )
+            assert len(cross_samples) > 0, "No CASIA-SURF cross-val samples found"
+            print(
+                f"[Data] Cross-Domain Val (CASIA-SURF train 04/05/06, "
+                f"{args.cross_val_frames_per_video} frames/video): {len(cross_samples)} "
+                f"(Real={sum(s.label == 0 for s in cross_samples)}, "
+                f"Spoof={sum(s.label == 1 for s in cross_samples)})"
+            )
+            cross_val_ds = CASIACeFAIRDataset(
+                cross_samples,
+                input_size=cfg.input_size,
+                mask_size=cfg.mask_size,
+                is_train=False,
+            )
+            cross_val_loader = DataLoader(
+                cross_val_ds,
+                batch_size=cfg.batch_size,
+                shuffle=False,
+                num_workers=args.num_workers,
+                pin_memory=(device.type == "cuda"),
+            )
 
     dl_generator = torch.Generator()
     dl_generator.manual_seed(cfg.seed)
@@ -301,7 +390,15 @@ def train(args: argparse.Namespace) -> None:
             return torch.cuda.amp.autocast(enabled=True) if use_amp else contextlib.nullcontext()
 
     start_epoch = 0
+    best_score = -float("inf")
     best_acer = float("inf")
+    select_metric = (
+        args.select_metric
+        if args.select_metric
+        else ("cross_composite" if cross_val_loader is not None else "val_composite")
+    )
+    print(f"[Model Selection] Criterion: {select_metric}")
+
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state_dict"])
@@ -310,8 +407,12 @@ def train(args: argparse.Namespace) -> None:
         if "scheduler_state_dict" in ckpt:
             scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0))
+        best_score = float(ckpt.get("best_score", -float("inf")))
         best_acer = float(ckpt.get("best_acer", float("inf")))
-        print(f"[Resume] From {args.resume} (epoch={start_epoch}, best_acer={best_acer:.4f})")
+        print(
+            f"[Resume] From {args.resume} (epoch={start_epoch}, "
+            f"best_score={best_score:.4f}, best_acer={best_acer:.4f})"
+        )
 
     history: List[Dict[str, object]] = []
 
@@ -357,47 +458,124 @@ def train(args: argparse.Namespace) -> None:
         val_metrics = evaluate_epoch(
             model, val_loader, device, threshold=cfg.decision_threshold
         )
+        cross_metrics = (
+            evaluate_epoch(
+                model, cross_val_loader, device, threshold=cfg.decision_threshold
+            )
+            if cross_val_loader is not None
+            else None
+        )
+        sel_score, sel_desc = compute_selection_score(
+            val_metrics, cross_metrics, select_metric
+        )
         elapsed = time.time() - t0
         cur_lr = optimizer.param_groups[0]["lr"]
 
-        print(
+        val_bp5 = val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"]
+        msg = (
             f"Epoch [{epoch + 1:02d}/{cfg.epochs:02d}] ({elapsed:.1f}s) | LR={cur_lr:.2e} | "
             f"Loss={avg_train['loss_total']:.4f} (cls={avg_train['loss_cls']:.4f}, "
             f"pix={avg_train['loss_pix']:.4f}, ft={avg_train['loss_ft']:.4f}) | "
-            f"Val ACER={val_metrics['acer']*100:.2f}% | EER={val_metrics['eer']*100:.2f}% | "
-            f"AUC={val_metrics['roc_auc']:.4f} | TPR@1e-3={val_metrics['tpr_at_far'].get('tpr@far=1e-03', 0)*100:.2f}%"
+            f"CeFA Val AUC={val_metrics['roc_auc']:.4f} EER={val_metrics['eer']*100:.2f}% "
+            f"APCER@BP5%={val_bp5*100:.2f}%"
         )
+        if cross_metrics is not None:
+            c_bp1 = cross_metrics["apcer_at_bpcer"]["bpcer=0.01"]["apcer_overall"]
+            c_bp5 = cross_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"]
+            c_bp5_max = cross_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_max"]
+            msg += (
+                f" | SURF CrossVal AUC={cross_metrics['roc_auc']:.4f} "
+                f"EER={cross_metrics['eer']*100:.2f}% "
+                f"APCER@BP1%={c_bp1*100:.2f}% "
+                f"APCER@BP5%={c_bp5*100:.2f}% (max={c_bp5_max*100:.2f}%)"
+            )
+        print(msg)
 
-        history.append(
-            {
-                "epoch": epoch + 1,
-                "lr": cur_lr,
-                "train": avg_train,
-                "val": val_metrics,
-            }
-        )
+        epoch_record: Dict[str, object] = {
+            "epoch": epoch + 1,
+            "lr": cur_lr,
+            "train": avg_train,
+            "val": val_metrics,
+            "selection_metric": select_metric,
+            "selection_score": sel_score,
+        }
+        if cross_metrics is not None:
+            epoch_record["cross_val"] = cross_metrics
+        history.append(epoch_record)
 
+        is_new_best = sel_score > best_score
+        next_best_score = max(best_score, sel_score)
+        next_best_acer = min(best_acer, float(val_metrics["acer"]))
         ckpt_payload = {
             "epoch": epoch + 1,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
-            "best_acer": min(best_acer, float(val_metrics["acer"])),
+            "select_metric": select_metric,
+            "best_score": next_best_score,
+            "best_acer": next_best_acer,
             "val_metrics": val_metrics,
+            "cross_val_metrics": cross_metrics,
             "config": cfg.to_dict(),
         }
         torch.save(ckpt_payload, os.path.join(args.output_dir, "checkpoint_latest.pth"))
 
-        if float(val_metrics["acer"]) <= best_acer:
-            best_acer = float(val_metrics["acer"])
+        if is_new_best:
+            best_score = sel_score
+            best_acer = next_best_acer
             torch.save(ckpt_payload, os.path.join(args.output_dir, "checkpoint_best.pth"))
-            print(
-                f"  -> Saved new best checkpoint (ACER={best_acer*100:.2f}%, thr={val_metrics['threshold']:.4f})"
-            )
+            print(f"  -> Saved new best checkpoint ({sel_desc})")
 
     with open(os.path.join(args.output_dir, "train_history.json"), "w", encoding="utf-8") as f:
         json.dump(history, f, indent=2)
-    print(f"\nTraining complete. Best Val ACER: {best_acer*100:.2f}%")
+
+    # Post-hoc temperature scaling calibration on the best checkpoint
+    best_ckpt_path = os.path.join(args.output_dir, "checkpoint_best.pth")
+    calib_loader = cross_val_loader if cross_val_loader is not None else val_loader
+    calib_source = "cross_val_surf_train" if cross_val_loader is not None else "in_domain_val"
+    if not args.skip_calibration and os.path.isfile(best_ckpt_path):
+        best_ckpt = torch.load(best_ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(best_ckpt["model_state_dict"])
+        raw_logits, calib_labels, calib_atks = collect_logits(model, calib_loader, device)
+        cal = fit_temperature_scaling(raw_logits, calib_labels)
+        temp = float(cal["temperature"])
+
+        scaled = raw_logits / temp
+        shifted = scaled - np.max(scaled, axis=1, keepdims=True)
+        exp_v = np.exp(shifted)
+        cal_real_probs = (exp_v / np.sum(exp_v, axis=1, keepdims=True))[:, 0]
+        cal_metrics = compute_iso_metrics(
+            calib_labels, cal_real_probs, threshold=None, attack_types=calib_atks
+        )
+        cal_bp5_thr = float(cal_metrics["apcer_at_bpcer"]["bpcer=0.05"]["threshold"])
+        cal_eer_thr = float(cal_metrics["eer_threshold"])
+
+        calibration_summary = {
+            "source": calib_source,
+            "temperature": temp,
+            "nll_before": cal["nll_before"],
+            "nll_after": cal["nll_after"],
+            "calibrated_eer_threshold": cal_eer_thr,
+            "calibrated_bpcer5_threshold": cal_bp5_thr,
+            "roc_auc": cal_metrics["roc_auc"],
+            "apcer_at_bpcer5": cal_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"],
+        }
+        best_ckpt.setdefault("config", cfg.to_dict())
+        best_ckpt["config"]["temperature"] = temp
+        best_ckpt["config"]["decision_threshold"] = cal_bp5_thr
+        best_ckpt["calibration"] = calibration_summary
+        torch.save(best_ckpt, best_ckpt_path)
+        with open(
+            os.path.join(args.output_dir, "calibration_summary.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump(calibration_summary, f, indent=2)
+        print(
+            f"[Calibration] ({calib_source}) T={temp:.4f} | "
+            f"NLL: {cal['nll_before']:.4f} -> {cal['nll_after']:.4f} | "
+            f"Calibrated thr(BPCER=5%)={cal_bp5_thr:.4f}, thr(EER)={cal_eer_thr:.4f}"
+        )
+
+    print(f"\nTraining complete. Best {select_metric}: {best_score:.4f}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -407,9 +585,57 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default=None, help="Path to JSON config")
     parser.add_argument("--data-root", type=str, default=None)
     parser.add_argument("--val-root", type=str, default=None)
-    parser.add_argument("--train-protocol", type=str, default=None)
-    parser.add_argument("--val-protocol", type=str, default=None)
-    parser.add_argument("--label-mode", type=str, default=None, choices=["cefa", "repo"])
+    parser.add_argument(
+        "--train-protocol",
+        type=str,
+        default=None,
+        help="CeFA 训练协议路径（支持逗号分隔多个协议文件）",
+    )
+    parser.add_argument(
+        "--val-protocol",
+        type=str,
+        default=None,
+        help="CeFA 同库验证协议路径（支持逗号分隔多个协议文件）",
+    )
+    parser.add_argument(
+        "--train-frames-per-video",
+        type=int,
+        default=1,
+        help="当训练协议为视频级目录时，每段视频均匀抽帧数",
+    )
+    parser.add_argument(
+        "--val-frames-per-video",
+        type=int,
+        default=5,
+        help="CeFA 同库验证集每段视频均匀抽帧数（默认 5 帧，避免仅取首帧）",
+    )
+    parser.add_argument(
+        "--cross-val-surf-root",
+        type=str,
+        default=None,
+        help="CASIA_SURF 根目录：启用跨库验证（严格只用 Training 04/05/06 三类攻击选模）",
+    )
+    parser.add_argument(
+        "--cross-val-frames-per-video",
+        type=int,
+        default=1,
+        help="CASIA-SURF 跨库验证集每段视频均匀抽帧数（默认 1 帧，共 1200 视频）",
+    )
+    parser.add_argument(
+        "--select-metric",
+        type=str,
+        default=None,
+        choices=[
+            "cross_composite",
+            "cross_auc",
+            "cross_apcer_at_bpcer5",
+            "val_composite",
+        ],
+        help="选模指标；传入 --cross-val-surf-root 时默认 cross_composite (AUC + 1-APCER@BPCER5%%)",
+    )
+    parser.add_argument(
+        "--label-mode", type=str, default=None, choices=["cefa", "repo", "auto"]
+    )
     parser.add_argument("--output-dir", type=str, default="./output/ir_cefa")
     parser.add_argument("--input-size", type=int, default=None)
     parser.add_argument("--width-mult", type=float, default=None)
@@ -433,6 +659,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--p-cutout", type=float, default=None)
     parser.add_argument("--p-partial", type=float, default=None)
+    parser.add_argument("--p-real-occlusion", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)
     parser.add_argument("--p-curved-shade", type=float, default=None)
     parser.add_argument("--p-print-artifacts", type=float, default=None)
@@ -443,6 +670,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument(
+        "--skip-calibration",
+        action="store_true",
+        help="跳过训练结束后的温度缩放校准",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 

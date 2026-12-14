@@ -69,15 +69,18 @@ def load_trained_model(
 
 
 def verify_reparameterization_equivalence(
-    train_model: IRMiniFASNetCDC, deploy_model: IRMiniFASNetCDC, input_size: int
+    train_model: IRMiniFASNetCDC,
+    deploy_model: IRMiniFASNetCDC,
+    input_size: int,
+    temperature: float = 1.0,
 ) -> float:
-    """Verify Rep-CDC algebraic folding matches eval() logits numerically."""
+    """Verify Rep-CDC (and optional temperature) algebraic folding matches eval() logits."""
     train_model.eval()
     deploy_model.eval()
     channels = int(getattr(deploy_model, "num_channels", 1))
     x = torch.randn(4, channels, input_size, input_size)
     with torch.no_grad():
-        y_train = train_model(x)
+        y_train = train_model(x) / float(temperature)
         y_deploy = deploy_model(x)
     max_diff = float((y_train - y_deploy).abs().max().item())
     assert max_diff < 1e-4, f"Rep-CDC folding mismatch too large: {max_diff}"
@@ -89,6 +92,7 @@ def export_deploy_onnx(
     output_path: str,
     input_size: int = 128,
     decision_threshold: Optional[float] = None,
+    temperature: Optional[float] = None,
 ) -> str:
     import onnx
 
@@ -122,22 +126,27 @@ def export_deploy_onnx(
             print(f"[Warning] onnxsim simplification skipped: {exc}")
 
     onnx.checker.check_model(model_onnx)
-    _write_onnx_metadata(output_path, decision_threshold)
+    _write_onnx_metadata(output_path, decision_threshold, temperature=temperature)
     return output_path
 
 
 def _write_onnx_metadata(
-    onnx_path: str, decision_threshold: Optional[float]
+    onnx_path: str,
+    decision_threshold: Optional[float],
+    temperature: Optional[float] = None,
 ) -> None:
-    """把判决阈值写入 ONNX 元数据，供端侧推理与评测读取。"""
-    if decision_threshold is None:
+    """把判决阈值与校准温度写入 ONNX 元数据，供端侧推理与评测读取。"""
+    props: Dict[str, str] = {}
+    if decision_threshold is not None:
+        props["decision_threshold"] = f"{float(decision_threshold):.6f}"
+    if temperature is not None:
+        props["temperature"] = f"{float(temperature):.6f}"
+    if not props:
         return
     import onnx
 
     model = onnx.load(onnx_path)
-    onnx.helper.set_model_props(
-        model, {"decision_threshold": f"{float(decision_threshold):.6f}"}
-    )
+    onnx.helper.set_model_props(model, props)
     onnx.save(model, onnx_path)
 
 
@@ -178,6 +187,7 @@ def quantize_onnx_int8(
     quant_mode: str = "dynamic",
     calib_dir: Optional[str] = None,
     decision_threshold: Optional[float] = None,
+    temperature: Optional[float] = None,
 ) -> str:
     from onnxruntime.quantization import (
         CalibrationDataReader,
@@ -225,7 +235,7 @@ def quantize_onnx_int8(
                 model_output=int8_onnx_path,
                 weight_type=QuantType.QUInt8,
             )
-    _write_onnx_metadata(int8_onnx_path, decision_threshold)
+    _write_onnx_metadata(int8_onnx_path, decision_threshold, temperature=temperature)
     return int8_onnx_path
 
 
@@ -262,19 +272,33 @@ def main() -> None:
         "--quant-mode", type=str, default="dynamic", choices=["dynamic", "static"]
     )
     parser.add_argument("--calib-dir", type=str, default=None)
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="温度缩放系数 T（缺省读取 checkpoint config['temperature']，默认 1.0）；折叠进 logits 权重零额外开销",
+    )
     args = parser.parse_args()
 
     train_model, input_size, ckpt_cfg = load_trained_model(
         args.checkpoint, input_size=args.input_size
     )
-    deploy_model = train_model.get_deploy_model()
+    temperature = (
+        float(args.temperature)
+        if args.temperature is not None
+        else float(ckpt_cfg.get("temperature", 1.0))
+    )
+    deploy_model = train_model.get_deploy_model(temperature=temperature)
     decision_threshold = float(ckpt_cfg.get("decision_threshold", 0.5))
 
     max_diff = verify_reparameterization_equivalence(
-        train_model, deploy_model, input_size
+        train_model, deploy_model, input_size, temperature=temperature
     )
     budget = summarize_edge_budget(deploy_model, input_size)
-    print(f"[OK] Rep-CDC folded cleanly (max logit diff={max_diff:.2e})")
+    print(
+        f"[OK] Rep-CDC & Temperature (T={temperature:.4f}) folded cleanly "
+        f"(max logit diff={max_diff:.2e})"
+    )
     print(
         f"[Edge Budget] Params: {budget['params_M']:.2f}M | MACs: {budget['macs_M']:.2f}M"
     )
@@ -285,6 +309,7 @@ def main() -> None:
         args.output_onnx,
         input_size,
         decision_threshold=decision_threshold,
+        temperature=temperature,
     )
     fp32_kb = os.path.getsize(args.output_onnx) / 1024.0
     print(f"[OK] FP32 ONNX exported: {args.output_onnx} ({fp32_kb:.1f} KB)")
@@ -296,6 +321,7 @@ def main() -> None:
         quant_mode=args.quant_mode,
         calib_dir=args.calib_dir,
         decision_threshold=decision_threshold,
+        temperature=temperature,
     )
     int8_kb = os.path.getsize(args.output_int8) / 1024.0
     print(

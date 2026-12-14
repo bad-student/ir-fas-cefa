@@ -539,6 +539,166 @@ class TestIRFASProject(unittest.TestCase):
             file_res = predictor.predict_file(img_path)
             self.assertIn(file_res["status"], ("real", "spoof"))
 
+    def test_apcer_at_fixed_bpcer(self):
+        from ir_fas.metrics import compute_apcer_at_bpcers
+
+        # 20 real scores: 0.05, 0.10, ..., 1.00; 4 spoof scores
+        y_true = np.array([0] * 20 + [1] * 4)
+        real_scores = np.concatenate(
+            [np.linspace(0.05, 1.0, 20), np.array([0.80, 0.20, 0.08, 0.01])]
+        )
+        attacks = ["real"] * 20 + ["04_en_b", "04_en_b", "05_enm_s", "06_enm_b"]
+        res = compute_apcer_at_bpcers(
+            y_true, real_scores, target_bpcers=(0.05, 0.10), attack_types=attacks
+        )
+        # At BPCER=0.05 (k=1): threshold = 0.10 -> real[0]=0.05 rejected (1/20=0.05)
+        # Spoof >= 0.10: 0.80, 0.20 -> 2/4 = 0.50 overall; 04_en_b=1.0
+        bp5 = res["bpcer=0.05"]
+        self.assertLessEqual(bp5["actual_bpcer"], 0.05 + 1e-9)
+        self.assertAlmostEqual(bp5["threshold"], 0.10, places=6)
+        self.assertAlmostEqual(bp5["apcer_overall"], 0.50, places=6)
+        self.assertAlmostEqual(bp5["apcer_max"], 1.0, places=6)
+
+        m = compute_iso_metrics(y_true, real_scores, threshold=0.5, attack_types=attacks)
+        self.assertIn("apcer_at_bpcer", m)
+        self.assertIn("bpcer=0.05", m["apcer_at_bpcer"])
+
+    def test_multiframe_cefa_and_surf_loaders(self):
+        import cv2
+
+        from ir_fas.dataset import load_casia_surf_protocol
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cefa_root = Path(tmp) / "CASIA_CeFA"
+            for folder, n_frames in [
+                ("Ethnicity/AF/AF-001/1_001_1_1_1/ir", 10),
+                ("Ethnicity/AF/AF-001/1_001_1_1_2/ir", 10),
+                ("Ethnicity/AF/AF-001/1_001_1_1_3/ir", 10),
+                ("Mask/3D-Mask/002/1_002_1_1_2_1_3/ir", 4),
+            ]:
+                d = cefa_root / folder
+                d.mkdir(parents=True)
+                for i in range(n_frames):
+                    cv2.imwrite(str(d / f"{i+1:04d}.jpg"), np.zeros((8, 8), dtype=np.uint8))
+
+            proto = cefa_root / "protocol" / "CASIA_CeFA@p4.1_video_dev.txt"
+            proto.parent.mkdir(parents=True)
+            proto.write_text(
+                "CASIA_CeFA/Ethnicity/AF/AF-001/1_001_1_1_1/color 0\n"
+                "CASIA_CeFA/Ethnicity/AF/AF-001/1_001_1_1_2/color 1\n"
+                "CASIA_CeFA/Ethnicity/AF/AF-001/1_001_1_1_3/color 1\n"
+                "CASIA_CeFA/Mask/3D-Mask/002/1_002_1_1_2_1_3/color 1\n",
+                encoding="utf-8",
+            )
+            samples = load_cefa_protocol(
+                str(cefa_root), str(proto), cefa_label_mode="auto", frames_per_video=5
+            )
+            # 5 + 5 + 5 + 4 = 19 frames
+            self.assertEqual(len(samples), 19)
+            self.assertEqual(sum(s.label == 0 for s in samples), 5)
+            self.assertEqual(sum(s.label == 1 for s in samples), 14)
+            atks = {s.attack_type for s in samples}
+            self.assertEqual(atks, {"real", "print_curved", "print_flat", "mask_3d"})
+
+            # Test CASIA-SURF protocol loader
+            surf_root = Path(tmp) / "CASIA_SURF"
+            for folder in [
+                "Data/Training/real_part/S1/real.rssdk/ir",
+                "Data/Training/fake_part/S1/04_en_b.rssdk/ir",
+            ]:
+                d = surf_root / folder
+                d.mkdir(parents=True)
+                for i in range(6):
+                    cv2.imwrite(str(d / f"{i+1:04d}.jpg"), np.zeros((8, 8), dtype=np.uint8))
+            surf_proto = surf_root / "protocol" / "CASIA_SURF@p1_video_train.txt"
+            surf_proto.parent.mkdir(parents=True)
+            surf_proto.write_text(
+                "CASIA_SURF/Data/Training/real_part/S1/real.rssdk/color 0\n"
+                "CASIA_SURF/Data/Training/fake_part/S1/04_en_b.rssdk/color 1\n",
+                encoding="utf-8",
+            )
+            surf_samples = load_casia_surf_protocol(
+                str(surf_root), splits=("train",), protocol_level="video", frames_per_video=3
+            )
+            self.assertEqual(len(surf_samples), 6)
+            self.assertEqual(sum(s.label == 0 for s in surf_samples), 3)
+            self.assertEqual({s.attack_type for s in surf_samples}, {"real", "04_en_b"})
+
+    def test_selection_score_prefers_cross_domain_metrics(self):
+        from train_cloud import compute_selection_score
+
+        val_m = {
+            "roc_auc": 1.0,
+            "apcer_at_bpcer": {"bpcer=0.05": {"apcer_overall": 0.0}},
+        }
+        cross_m = {
+            "roc_auc": 0.80,
+            "apcer_at_bpcer": {"bpcer=0.05": {"apcer_overall": 0.40}},
+        }
+        score, _ = compute_selection_score(val_m, cross_m, "cross_composite")
+        self.assertAlmostEqual(score, 0.5 * 0.80 + 0.5 * 0.60, places=6)
+        score_auc, _ = compute_selection_score(val_m, cross_m, "cross_auc")
+        self.assertAlmostEqual(score_auc, 0.80, places=6)
+
+    def test_focal_and_label_smoothing_mutually_exclusive(self):
+        from ir_fas.losses import FocalCrossEntropyLoss
+
+        with self.assertRaises(ValueError):
+            FocalCrossEntropyLoss(gamma=1.5, label_smoothing=0.05)
+
+        # Standard CE + label smoothing (new default)
+        loss_ce_ls = FocalCrossEntropyLoss(gamma=0.0, label_smoothing=0.05)
+        logits = torch.randn(4, 2)
+        labels = torch.tensor([0, 1, 0, 1])
+        self.assertTrue(torch.isfinite(loss_ce_ls(logits, labels)))
+
+        # Pure focal without label smoothing
+        loss_focal = FocalCrossEntropyLoss(gamma=1.5, label_smoothing=0.0)
+        self.assertTrue(torch.isfinite(loss_focal(logits, labels)))
+
+    def test_real_samples_receive_occlusion_without_flipping_label(self):
+        aug = IRSpoofAugmentor(
+            input_size=128, mask_size=16, p_real_occlusion=1.0, p_ir_illum=0.0
+        )
+        real_img = np.full((128, 128), 120, dtype=np.uint8)
+        out_img, pix_mask, label, atk = aug(
+            real_img, label=0, attack_type="real", is_train=True, seed=123
+        )
+        self.assertEqual(label, 0)
+        self.assertEqual(atk, "real")
+        self.assertTrue(np.allclose(pix_mask, 1.0))
+        # Occlusion must modify image pixels
+        self.assertFalse(np.array_equal(out_img, real_img))
+
+    def test_temperature_scaling_and_deploy_folding(self):
+        from ir_fas.metrics import fit_temperature_scaling
+
+        # Overconfident logits with some mistakes should yield T > 1 and lower NLL
+        rng = np.random.RandomState(0)
+        y = np.array([0] * 50 + [1] * 50)
+        logits = np.zeros((100, 2), dtype=np.float64)
+        logits[:50, 0] = 12.0
+        logits[50:, 1] = 12.0
+        # Inject 10% errors so T=1 is severely overconfident
+        logits[:5] = np.array([0.0, 12.0])
+        logits[50:55] = np.array([12.0, 0.0])
+        logits += rng.normal(0.0, 0.5, size=logits.shape)
+
+        cal = fit_temperature_scaling(logits, y)
+        self.assertGreater(cal["temperature"], 1.5)
+        self.assertLess(cal["nll_after"], cal["nll_before"])
+
+        # Verify algebraic folding of temperature into deploy_model.logits.weight
+        model = build_ir_minifas_cdc(input_size=128, include_aux_heads=True)
+        model.eval()
+        T = float(cal["temperature"])
+        deploy_model = model.get_deploy_model(temperature=T)
+        x = torch.randn(3, 1, 128, 128)
+        with torch.no_grad():
+            y_train_scaled = model(x) / T
+            y_deploy = deploy_model(x)
+        self.assertTrue(torch.allclose(y_train_scaled, y_deploy, atol=1e-5, rtol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()

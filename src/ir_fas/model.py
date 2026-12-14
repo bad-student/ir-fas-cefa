@@ -585,21 +585,28 @@ class IRMiniFASNetCDC(nn.Module):
 
         return cls_logits
 
-    def reparameterize_for_deploy(self) -> "IRMiniFASNetCDC":
-        """Fold all RepCDC2d layers into standard Conv2d and prune auxiliary heads."""
+    def reparameterize_for_deploy(self, temperature: float = 1.0) -> "IRMiniFASNetCDC":
+        """Fold RepCDC2d layers into Conv2d, fold optional temperature into logits, and prune aux heads."""
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
         self.eval()
         for module in self.modules():
             if isinstance(module, RepCDC2d):
                 module.reparameterize()
+        if temperature != 1.0:
+            with torch.no_grad():
+                self.logits.weight.div_(float(temperature))
+                if self.logits.bias is not None:
+                    self.logits.bias.div_(float(temperature))
         self.ft_generator = None
         self.pix_head = None
         self.include_aux_heads = False
         return self
 
-    def get_deploy_model(self) -> "IRMiniFASNetCDC":
+    def get_deploy_model(self, temperature: float = 1.0) -> "IRMiniFASNetCDC":
         """Return a deep-copied, reparameterized, aux-pruned model for edge ONNX export."""
         deploy_model = copy.deepcopy(self).cpu()
-        deploy_model.reparameterize_for_deploy()
+        deploy_model.reparameterize_for_deploy(temperature=temperature)
         return deploy_model
 
 

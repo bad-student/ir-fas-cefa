@@ -28,11 +28,23 @@ ATTACK_CATEGORIES = (
 # 协议与路径都无法判定攻击类别时使用，避免把未知攻击误标为某一已知物理类型
 UNKNOWN_ATTACK = "unknown"
 
-# CeFA 样本目录形如 <ethnicity>_<subject>_<seq>_<env>_<attack>。
-# 已知攻击后缀 3_1_4 对应 2D 屏幕/视频回放（IR 帧可见屏幕点阵/摩尔纹）；
-# 若官方标注不同，只需调整这张表。
-_CEFA_SPOOF_SUFFIX_TO_ATTACK = {
-    "3_1_4": "replay_screen",
+# CeFA 官方目录编码（见 CASIA_CeFA/readme.md）：
+# 5 段目录：<Race>_<ID>_<AcqDevice>_<Session>_<PAI>
+#   PAI: 1=Real, 2=Cloth(布/弯折打印), 3=Pic(平面照片), 4=Screen(视频回放)
+# 7 段目录（3D-Mask / Silicone-Mask）：<MaskType>_<ID>_<Dress>_<Glass>_<Dev>_<Session>_<Light>
+_CEFA_PAI_TO_ATTACK = {
+    "2": "print_curved",
+    "3": "print_flat",
+    "4": "replay_screen",
+}
+
+SURF_ATTACK_DESC: Dict[str, str] = {
+    "01_e_s": "眼部挖孔+平面纸",
+    "02_e_b": "眼部挖孔+弯曲纸",
+    "03_en_s": "眼鼻挖孔+平面纸",
+    "04_en_b": "眼鼻挖孔+弯曲纸",
+    "05_enm_s": "眼鼻嘴挖孔+平面纸",
+    "06_enm_b": "眼鼻嘴挖孔+弯曲纸",
 }
 
 
@@ -44,17 +56,19 @@ class CeFASample:
 
 
 def _cefa_folder_attack(path_str: str) -> Optional[str]:
-    """从 CeFA 样本目录名解析攻击类型（仅对形如 1_186_3_1_4 的目录生效）。
+    """从 CeFA 样本目录名解析攻击类型。
 
-    从叶向根扫描所有 5 段全数字的路径部分；某部分后缀不在映射表时继续
-    向前找，而不是提前终止。
+    支持官方 5 段目录（Race_ID_AcqDevice_Session_PAI）与 7 段 3D/硅胶面具目录。
+    从叶向根扫描，未命中时继续向前找。
     """
     for part in reversed(path_str.replace("\\", "/").split("/")):
         tokens = part.split("_")
         if len(tokens) == 5 and all(t.isdigit() for t in tokens):
-            atk = _CEFA_SPOOF_SUFFIX_TO_ATTACK.get("_".join(tokens[2:]))
+            atk = _CEFA_PAI_TO_ATTACK.get(tokens[4])
             if atk is not None:
                 return atk
+        elif len(tokens) == 7 and all(t.isdigit() for t in tokens) and tokens[0] in ("1", "2"):
+            return "mask_3d"
     return None
 
 
@@ -108,33 +122,63 @@ _IR_SUFFIX_RE = re.compile(
 )
 
 
-def _first_image_in_dir(directory: Path) -> Optional[Path]:
-    imgs = sorted(
+def _list_images_in_dir(directory: Path) -> List[Path]:
+    return sorted(
         p
         for p in directory.iterdir()
         if p.is_file()
         and not p.name.startswith(".")
         and p.suffix.lower() in _IMAGE_EXTS
     )
+
+
+def _first_image_in_dir(directory: Path) -> Optional[Path]:
+    imgs = _list_images_in_dir(directory)
     return imgs[0] if imgs else None
 
 
-def _as_ir_sample(path: Path) -> Optional[Path]:
-    """Return the IR image file for a token path (either a file or a sample folder)."""
+def _sample_images_in_dir(directory: Path, num_frames: int = 1) -> List[Path]:
+    """Deterministically sample up to `num_frames` uniformly spaced frames from a video dir."""
+    imgs = _list_images_in_dir(directory)
+    if not imgs:
+        return []
+    if num_frames <= 1 or len(imgs) == 1:
+        return [imgs[0]]
+    if num_frames >= len(imgs):
+        return imgs
+    indices = np.linspace(0, len(imgs) - 1, num=num_frames)
+    picked: List[Path] = []
+    seen: set[int] = set()
+    for raw_i in indices:
+        idx = int(round(float(raw_i)))
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(imgs[idx])
+    return picked
+
+
+def _as_ir_samples(path: Path, frames_per_video: int = 1) -> List[Path]:
+    """Return IR image file(s) for a token path (either a file or a video/sample folder)."""
     if path.is_file():
-        return path
+        return [path]
     if not path.is_dir():
-        return None
+        return []
     if path.name.lower() == "ir":
-        return _first_image_in_dir(path)
+        return _sample_images_in_dir(path, frames_per_video)
     for name in _IR_IMAGE_NAMES:
         candidate = path / name
         if candidate.is_file():
-            return candidate
+            return [candidate]
     ir_dir = path / "ir"
     if ir_dir.is_dir():
-        return _first_image_in_dir(ir_dir)
-    return None
+        return _sample_images_in_dir(ir_dir, frames_per_video)
+    return []
+
+
+def _as_ir_sample(path: Path) -> Optional[Path]:
+    """Return the first IR image file for a token path (either a file or a sample folder)."""
+    found = _as_ir_samples(path, frames_per_video=1)
+    return found[0] if found else None
 
 
 def _redirect_to_ir(token: str) -> Optional[str]:
@@ -163,17 +207,37 @@ def _redirect_to_ir(token: str) -> Optional[str]:
     return "/".join(rewritten) if changed else None
 
 
-def _resolve_ir_path(root_dir: Path, raw_token: str) -> Optional[Path]:
-    """Resolve an IR image path from a CeFA protocol token or sample folder.
+def _strip_dataset_prefix(token: str, root_dir: Path) -> str:
+    """Strip leading dataset root folder name (e.g. `CASIA_CeFA/`) if already inside `root_dir`."""
+    clean = token.replace("\\", "/").lstrip("/")
+    root_name = root_dir.name
+    if root_name and clean.startswith(root_name + "/"):
+        return clean[len(root_name) + 1 :]
+    for prefix in ("CASIA_CeFA/", "CASIA-SURF-CeFA/"):
+        if clean.startswith(prefix) and not (root_dir / prefix.rstrip("/")).is_dir():
+            return clean[len(prefix) :]
+    return clean
+
+
+def _resolve_ir_paths(
+    root_dir: Path, raw_token: str, frames_per_video: int = 1
+) -> List[Path]:
+    """Resolve IR image path(s) from a CeFA protocol token or sample folder.
 
     协议 token 指向 profile/rgb/color/depth 时只接受改写后的 IR 文件；
-    IR 缺失即返回 None，绝不回退到可见光或深度图。
+    IR 缺失即返回空列表，绝不回退到可见光或深度图。
     """
-    token = raw_token.replace("\\", "/")
+    token = _strip_dataset_prefix(raw_token, root_dir)
     ir_token = _redirect_to_ir(token)
     if ir_token is not None:
-        return _as_ir_sample(root_dir / ir_token)
-    return _as_ir_sample(root_dir / token)
+        return _as_ir_samples(root_dir / ir_token, frames_per_video=frames_per_video)
+    return _as_ir_samples(root_dir / token, frames_per_video=frames_per_video)
+
+
+def _resolve_ir_path(root_dir: Path, raw_token: str) -> Optional[Path]:
+    """Resolve a single IR image path from a CeFA protocol token or sample folder."""
+    found = _resolve_ir_paths(root_dir, raw_token, frames_per_video=1)
+    return found[0] if found else None
 
 
 _SPLIT_PHASE = {"train": "phase1", "dev": "phase1", "test": "phase2"}
@@ -229,100 +293,140 @@ def _looks_like_cefa_layout(root: Path, max_depth: int = 4) -> bool:
     return _scan(root, 1)
 
 
+def _resolve_protocol_label_mode(protocol_file: str, cefa_label_mode: str) -> str:
+    if cefa_label_mode != "auto":
+        return cefa_label_mode
+    name = Path(protocol_file).name
+    if name.startswith("CASIA_CeFA@") or name.startswith("CASIA_SURF@"):
+        return "repo"
+    return "cefa"
+
+
 def load_cefa_protocol(
     root_dir: str,
-    protocol_file: Optional[str] = None,
+    protocol_file: Optional[Union[str, Sequence[str]]] = None,
     cefa_label_mode: str = "cefa",
+    frames_per_video: int = 1,
 ) -> List[CeFASample]:
     """Load CASIA-SURF CeFA samples from protocol txt/csv or directory tree.
 
     Args:
         root_dir: Root directory containing CeFA images.
-        protocol_file: Path to protocol `.txt` or `.csv`. If None, scans subdirectories.
+        protocol_file: Path (or comma-separated paths / sequence of paths) to protocol `.txt` or `.csv`.
+            If None, scans subdirectories.
         cefa_label_mode:
-            - "cefa": raw `1 = Real, 0 = Spoof` -> converted to `0 = Real, 1 = Spoof`.
-            - "repo": raw `0 = Real, 1 = Spoof` -> kept as `0 = Real, 1 = Spoof`.
+            - "cefa": raw `1 = Real, 0 = Spoof` -> converted to `0 = Real, 1 = Spoof` (Challenge 4@N protocols).
+            - "repo": raw `0 = Real, 1 = Spoof` -> kept as `0 = Real, 1 = Spoof` (Official CASIA_CeFA@p* protocols).
+            - "auto": detects `CASIA_CeFA@` / `CASIA_SURF@` -> "repo", else "cefa".
+        frames_per_video: Number of uniformly spaced IR frames to sample when a protocol entry
+            points to a video directory (default: 1 = first frame).
     """
-    if cefa_label_mode not in ("cefa", "repo"):
+    if cefa_label_mode not in ("cefa", "repo", "auto"):
         raise ValueError(f"Unsupported cefa_label_mode: {cefa_label_mode!r}")
 
     root = Path(root_dir)
     samples: List[CeFASample] = []
 
-    if protocol_file is not None and os.path.isfile(protocol_file):
-        skipped_tokens: List[str] = []
-        unlabeled_lines = 0
-        with open(protocol_file, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.replace(",", " ").split()
-                if len(parts) < 2:
-                    unlabeled_lines += 1
-                    continue
+    proto_files: List[str] = []
+    if isinstance(protocol_file, str):
+        proto_files = [p.strip() for p in protocol_file.split(",") if p.strip()]
+    elif protocol_file is not None:
+        proto_files = [str(p).strip() for p in protocol_file if str(p).strip()]
 
-                explicit_atk: Optional[str] = None
-                if parts[-1].lstrip("-").isdigit():
-                    raw_label = int(parts[-1])
-                    path_tokens = parts[:-1]
-                elif len(parts) >= 3 and parts[-2].lstrip("-").isdigit():
-                    raw_label = int(parts[-2])
-                    explicit_atk = parts[-1]
-                    path_tokens = parts[:-2]
-                else:
-                    unlabeled_lines += 1
-                    continue
+    existing_protos = [p for p in proto_files if os.path.isfile(p)]
+    if proto_files and not existing_protos:
+        raise FileNotFoundError(f"Protocol file(s) not found: {proto_files}")
 
-                if cefa_label_mode == "cefa":
-                    label = 0 if raw_label == 1 else 1
-                else:
-                    label = 0 if raw_label == 0 else 1
+    if existing_protos:
+        dedupe = len(existing_protos) > 1
+        seen_paths: set[str] = set()
+        for pf in existing_protos:
+            eff_mode = _resolve_protocol_label_mode(pf, cefa_label_mode)
+            skipped_tokens: List[str] = []
+            unlabeled_lines = 0
+            pf_loaded = 0
+            with open(pf, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.replace(",", " ").split()
+                    if len(parts) < 2:
+                        unlabeled_lines += 1
+                        continue
 
-                ir_path: Optional[Path] = None
-                for tok in reversed(path_tokens):
-                    if "ir" in tok.lower():
-                        ir_path = _resolve_ir_path(
-                            _resolve_split_root(root, tok), tok
-                        )
-                        if ir_path is not None:
-                            break
-                if ir_path is None:
+                    explicit_atk: Optional[str] = None
+                    if parts[-1].lstrip("-").isdigit():
+                        raw_label = int(parts[-1])
+                        path_tokens = parts[:-1]
+                    elif len(parts) >= 3 and parts[-2].lstrip("-").isdigit():
+                        raw_label = int(parts[-2])
+                        explicit_atk = parts[-1]
+                        path_tokens = parts[:-2]
+                    else:
+                        unlabeled_lines += 1
+                        continue
+
+                    if eff_mode == "cefa":
+                        label = 0 if raw_label == 1 else 1
+                    else:
+                        label = 0 if raw_label == 0 else 1
+
+                    ir_paths: List[Path] = []
                     for tok in reversed(path_tokens):
-                        ir_path = _resolve_ir_path(
-                            _resolve_split_root(root, tok), tok
-                        )
-                        if ir_path is not None:
-                            break
+                        if "ir" in tok.lower():
+                            ir_paths = _resolve_ir_paths(
+                                _resolve_split_root(root, tok),
+                                tok,
+                                frames_per_video=frames_per_video,
+                            )
+                            if ir_paths:
+                                break
+                    if not ir_paths:
+                        for tok in reversed(path_tokens):
+                            ir_paths = _resolve_ir_paths(
+                                _resolve_split_root(root, tok),
+                                tok,
+                                frames_per_video=frames_per_video,
+                            )
+                            if ir_paths:
+                                break
 
-                if ir_path is None:
-                    skipped_tokens.append("/".join(path_tokens))
-                    continue
+                    if not ir_paths:
+                        skipped_tokens.append("/".join(path_tokens))
+                        continue
 
-                atk = infer_attack_type(str(ir_path), label, explicit_atk)
-                samples.append(CeFASample(str(ir_path), label, atk))
+                    for ir_path in ir_paths:
+                        ir_str = str(ir_path)
+                        if dedupe and ir_str in seen_paths:
+                            continue
+                        if dedupe:
+                            seen_paths.add(ir_str)
+                        atk = infer_attack_type(ir_str, label, explicit_atk)
+                        samples.append(CeFASample(ir_str, label, atk))
+                        pf_loaded += 1
 
-        if not samples and unlabeled_lines and not skipped_tokens:
-            raise ValueError(
-                f"协议文件 {protocol_file} 的 {unlabeled_lines} 行均不含标签列，"
-                "疑似提交模板（test_res/dev_res）；评测需要带标签的协议，"
-                "请使用 4@N_dev_ref.txt 或 4@N_train.txt"
-            )
+            if not pf_loaded and unlabeled_lines and not skipped_tokens:
+                raise ValueError(
+                    f"协议文件 {pf} 的 {unlabeled_lines} 行均不含标签列，"
+                    "疑似提交模板（test_res/dev_res）；评测需要带标签的协议，"
+                    "请使用带标签的 dev/train 协议"
+                )
 
-        if unlabeled_lines:
-            warnings.warn(
-                f"协议文件 {protocol_file} 有 {unlabeled_lines} 行不含标签列被跳过；"
-                "若为官方提交模板请改用带标签协议",
-                stacklevel=2,
-            )
+            if unlabeled_lines:
+                warnings.warn(
+                    f"协议文件 {pf} 有 {unlabeled_lines} 行不含标签列被跳过；"
+                    "若为官方提交模板请改用带标签协议",
+                    stacklevel=2,
+                )
 
-        if skipped_tokens:
-            warnings.warn(
-                f"{len(skipped_tokens)}/{len(skipped_tokens) + len(samples)} 条有标签"
-                f"协议样本未解析到 IR 文件被跳过，示例: {skipped_tokens[:3]}；"
-                "请检查数据根目录与 ir/ 目录完整性",
-                stacklevel=2,
-            )
+            if skipped_tokens:
+                warnings.warn(
+                    f"{len(skipped_tokens)}/{len(skipped_tokens) + pf_loaded} 条有标签"
+                    f"协议样本未解析到 IR 文件被跳过，示例: {skipped_tokens[:3]}；"
+                    "请检查数据根目录与 ir/ 目录完整性",
+                    stacklevel=2,
+                )
         return samples
 
     if _looks_like_cefa_layout(root):
@@ -351,6 +455,80 @@ def load_cefa_protocol(
         label = 0 if is_real else 1
         atk = infer_attack_type(rel, label)
         samples.append(CeFASample(str(p), label, atk))
+    return samples
+
+
+def _extract_surf_attack_type(ir_path: Path, label: int) -> str:
+    if label == 0:
+        return "real"
+    for part in reversed(ir_path.parts):
+        if part.endswith(".rssdk"):
+            return part[: -len(".rssdk")]
+    return UNKNOWN_ATTACK
+
+
+def load_casia_surf_protocol(
+    surf_root: str,
+    splits: Sequence[str] = ("train",),
+    protocol_level: str = "video",
+    frames_per_video: int = 1,
+) -> List[CeFASample]:
+    """Load CASIA-SURF single-modal IR samples from official protocol files.
+
+    Official CASIA-SURF splits & attack coverage:
+      - `train`: 04_en_b, 05_enm_s, 06_enm_b + real (recommended for cross-dataset model selection)
+      - `dev` / `test`: 01_e_s, 02_e_b, 03_en_s + real (reserved for final held-out testing)
+    """
+    root = Path(surf_root)
+    proto_dir = root / "protocol"
+    if not proto_dir.is_dir():
+        raise FileNotFoundError(
+            f"未找到 CASIA-SURF 协议目录: {proto_dir}，请确认路径指向 CASIA_SURF 根目录"
+        )
+
+    samples: List[CeFASample] = []
+    seen_paths: set[str] = set()
+
+    for split in splits:
+        proto_file = proto_dir / f"CASIA_SURF@p1_{protocol_level}_{split}.txt"
+        if not proto_file.is_file():
+            raise FileNotFoundError(f"CASIA-SURF 协议文件不存在: {proto_file}")
+
+        skipped = 0
+        loaded = 0
+        with open(proto_file, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) < 2:
+                    continue
+                rel_token, raw_lbl = parts[0], int(parts[1])
+                # CASIA-SURF official convention: 0 = live (Real), 1 = fake (Spoof)
+                label = 0 if raw_lbl == 0 else 1
+                clean_rel = rel_token.replace("\\", "/").lstrip("/")
+                if clean_rel.startswith("CASIA_SURF/"):
+                    clean_rel = clean_rel[len("CASIA_SURF/") :]
+                rewritten = [
+                    "ir" if p.lower() == "color" else p for p in clean_rel.split("/")
+                ]
+                target = root.joinpath(*rewritten)
+                ir_paths = _as_ir_samples(target, frames_per_video=frames_per_video)
+                if not ir_paths:
+                    skipped += 1
+                    continue
+                for ir_path in ir_paths:
+                    ir_str = str(ir_path)
+                    if ir_str in seen_paths:
+                        continue
+                    seen_paths.add(ir_str)
+                    atk = _extract_surf_attack_type(ir_path, label)
+                    samples.append(CeFASample(ir_str, label, atk))
+                    loaded += 1
+
+        if skipped:
+            warnings.warn(
+                f"CASIA-SURF {proto_file.name}: {skipped} 条样本未找到对应 IR 图像被跳过",
+                stacklevel=2,
+            )
     return samples
 
 
@@ -392,6 +570,7 @@ class IRSpoofAugmentor:
         mask_size: int = 16,
         p_cutout: float = 0.25,
         p_partial: float = 0.25,
+        p_real_occlusion: float = 0.15,
         p_replay_glare: float = 0.30,
         p_curved_shade: float = 0.25,
         p_print_artifacts: float = 0.60,
@@ -402,6 +581,7 @@ class IRSpoofAugmentor:
         self.mask_size = mask_size
         self.p_cutout = p_cutout
         self.p_partial = p_partial
+        self.p_real_occlusion = p_real_occlusion
         self.p_replay_glare = p_replay_glare
         self.p_curved_shade = p_curved_shade
         self.p_print_artifacts = p_print_artifacts
@@ -448,6 +628,30 @@ class IRSpoofAugmentor:
         )
         return out_img, np.clip(pix_mask, 0.0, 1.0).astype(np.float32)
 
+    def apply_sunglass_or_mask_occlusion(
+        self, img: np.ndarray, py_rng: Any = random
+    ) -> np.ndarray:
+        """Apply synthetic sunglasses (dark band) or face mask (bright lower block).
+
+        Shared by both bona fide and spoof samples during training so the model
+        does not learn a spurious shortcut 'occlusion => spoof'.
+        """
+        h, w = img.shape[:2]
+        out_img = img.copy()
+        if py_rng.random() < 0.5:
+            y1 = int(h * py_rng.uniform(0.24, 0.30))
+            y2 = int(h * py_rng.uniform(0.42, 0.48))
+            x1 = int(w * py_rng.uniform(0.12, 0.20))
+            x2 = int(w * py_rng.uniform(0.80, 0.88))
+            out_img[y1:y2, x1:x2] = py_rng.randint(10, 45)
+        else:
+            y1 = int(h * py_rng.uniform(0.54, 0.60))
+            y2 = int(h * py_rng.uniform(0.88, 0.95))
+            x1 = int(w * py_rng.uniform(0.14, 0.20))
+            x2 = int(w * py_rng.uniform(0.80, 0.86))
+            out_img[y1:y2, x1:x2] = py_rng.randint(150, 230)
+        return out_img
+
     def synthesize_partial_occlusion(
         self,
         spoof_img: np.ndarray,
@@ -476,16 +680,8 @@ class IRSpoofAugmentor:
             real_region[:, split_x:] = 1.0
             out_img = self._feather_blend(spoof_img, real_img, real_region)
         else:
-            out_img = spoof_img.copy()
+            out_img = self.apply_sunglass_or_mask_occlusion(spoof_img, py_rng=py_rng)
             real_region = np.zeros((h, w), dtype=np.float32)
-            if py_rng.random() < 0.5:
-                y1, y2 = int(h * 0.26), int(h * 0.45)
-                x1, x2 = int(w * 0.15), int(w * 0.85)
-                out_img[y1:y2, x1:x2] = py_rng.randint(10, 45)
-            else:
-                y1, y2 = int(h * 0.56), int(h * 0.92)
-                x1, x2 = int(w * 0.16), int(w * 0.84)
-                out_img[y1:y2, x1:x2] = py_rng.randint(150, 230)
 
         pix_mask = cv2.resize(
             real_region, (self.mask_size, self.mask_size), interpolation=cv2.INTER_AREA
@@ -661,6 +857,8 @@ class IRSpoofAugmentor:
             img = cv2.flip(img, 1)
 
         if label == 0:
+            if py_rng.random() < self.p_real_occlusion:
+                img = self.apply_sunglass_or_mask_occlusion(img, py_rng=py_rng)
             if py_rng.random() < self.p_ir_illum:
                 img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
             pix_mask = np.ones((self.mask_size, self.mask_size), dtype=np.float32)
