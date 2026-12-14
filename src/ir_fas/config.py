@@ -40,10 +40,8 @@ class IRFASConfig:
     temperature: float = 1.0
     decision_threshold: float = 0.5
 
-    # 6-attack synthesis probabilities
-    p_cutout: float = 0.25
-    p_partial: float = 0.25
-    p_real_occlusion: float = 0.15
+    # Physics-inspired IR augmentation probabilities
+    p_occlusion: float = 0.15
     p_replay_glare: float = 0.30
     p_curved_shade: float = 0.25
     p_print_artifacts: float = 0.60

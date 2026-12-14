@@ -174,9 +174,7 @@ def train(args: argparse.Namespace) -> None:
         "focal_gamma",
         "label_smoothing",
         "decision_threshold",
-        "p_cutout",
-        "p_partial",
-        "p_real_occlusion",
+        "p_occlusion",
         "p_replay_glare",
         "p_curved_shade",
         "p_print_artifacts",
@@ -254,9 +252,7 @@ def train(args: argparse.Namespace) -> None:
         augmentor = IRSpoofAugmentor(
             input_size=cfg.input_size,
             mask_size=cfg.mask_size,
-            p_cutout=cfg.p_cutout,
-            p_partial=cfg.p_partial,
-            p_real_occlusion=cfg.p_real_occlusion,
+            p_occlusion=cfg.p_occlusion,
             p_replay_glare=cfg.p_replay_glare,
             p_curved_shade=cfg.p_curved_shade,
             p_print_artifacts=cfg.p_print_artifacts,
@@ -657,9 +653,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="固定判决阈值，应在独立开发集上校准",
     )
-    parser.add_argument("--p-cutout", type=float, default=None)
-    parser.add_argument("--p-partial", type=float, default=None)
-    parser.add_argument("--p-real-occlusion", type=float, default=None)
+    parser.add_argument("--p-occlusion", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)
     parser.add_argument("--p-curved-shade", type=float, default=None)
     parser.add_argument("--p-print-artifacts", type=float, default=None)

@@ -115,15 +115,9 @@ class TestIRFASProject(unittest.TestCase):
         real_img = np.full((128, 128), 160, dtype=np.uint8)
         spoof_img = np.full((128, 128), 90, dtype=np.uint8)
 
-        cut_img, cut_mask = aug.synthesize_cutout_mask(spoof_img, real_img)
-        self.assertEqual(cut_img.shape, (128, 128))
-        self.assertEqual(cut_mask.shape, (16, 16))
-        self.assertGreater(float(cut_mask.max()), 0.2)
-        self.assertLess(float(cut_mask.min()), 0.1)
-
-        part_img, part_mask = aug.synthesize_partial_occlusion(spoof_img, real_img)
-        self.assertEqual(part_img.shape, (128, 128))
-        self.assertEqual(part_mask.shape, (16, 16))
+        occ_img = aug.apply_sunglass_or_mask_occlusion(spoof_img)
+        self.assertEqual(occ_img.shape, (128, 128))
+        self.assertFalse(np.array_equal(occ_img, spoof_img))
 
         glare_img = aug.apply_replay_screen_artifacts(spoof_img)
         self.assertEqual(glare_img.shape, (128, 128))
@@ -131,7 +125,7 @@ class TestIRFASProject(unittest.TestCase):
         curved_img = aug.apply_curved_paper_shading(spoof_img)
         self.assertEqual(curved_img.shape, (128, 128))
 
-        ft = generate_ir_ft(cut_img, (16, 16))
+        ft = generate_ir_ft(glare_img, (16, 16))
         self.assertEqual(ft.shape, (16, 16))
         self.assertGreaterEqual(float(ft.min()), 0.0)
         self.assertLessEqual(float(ft.max()), 1.0)
@@ -658,7 +652,7 @@ class TestIRFASProject(unittest.TestCase):
 
     def test_real_samples_receive_occlusion_without_flipping_label(self):
         aug = IRSpoofAugmentor(
-            input_size=128, mask_size=16, p_real_occlusion=1.0, p_ir_illum=0.0
+            input_size=128, mask_size=16, p_occlusion=1.0, p_ir_illum=0.0
         )
         real_img = np.full((128, 128), 120, dtype=np.uint8)
         out_img, pix_mask, label, atk = aug(

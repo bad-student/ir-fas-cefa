@@ -562,15 +562,13 @@ def generate_ir_ft(
 
 
 class IRSpoofAugmentor:
-    """Physics-inspired IR augmentation & online attack synthesis for all 6 attack types."""
+    """Physics-inspired IR augmentation (illumination, bilateral occlusion, sensor artifacts)."""
 
     def __init__(
         self,
         input_size: int = 128,
         mask_size: int = 16,
-        p_cutout: float = 0.25,
-        p_partial: float = 0.25,
-        p_real_occlusion: float = 0.15,
+        p_occlusion: float = 0.15,
         p_replay_glare: float = 0.30,
         p_curved_shade: float = 0.25,
         p_print_artifacts: float = 0.60,
@@ -579,61 +577,19 @@ class IRSpoofAugmentor:
     ) -> None:
         self.input_size = input_size
         self.mask_size = mask_size
-        self.p_cutout = p_cutout
-        self.p_partial = p_partial
-        self.p_real_occlusion = p_real_occlusion
+        self.p_occlusion = p_occlusion
         self.p_replay_glare = p_replay_glare
         self.p_curved_shade = p_curved_shade
         self.p_print_artifacts = p_print_artifacts
         self.p_mask3d_artifacts = p_mask3d_artifacts
         self.p_ir_illum = p_ir_illum
 
-    def _feather_blend(
-        self, base: np.ndarray, overlay: np.ndarray, binary_mask: np.ndarray
-    ) -> np.ndarray:
-        soft = cv2.GaussianBlur(binary_mask.astype(np.float32), (5, 5), 1.5)
-        soft = np.clip(soft, 0.0, 1.0)
-        blended = (
-            base.astype(np.float32) * (1.0 - soft) + overlay.astype(np.float32) * soft
-        )
-        return np.clip(blended, 0, 255).astype(np.uint8)
-
-    def synthesize_cutout_mask(
-        self,
-        spoof_img: np.ndarray,
-        real_img: np.ndarray,
-        py_rng: Any = random,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Synthesize an eye/mouth cutout mask attack exposing real IR skin."""
-        h, w = spoof_img.shape[:2]
-        cut_mask = np.zeros((h, w), dtype=np.float32)
-        mode = py_rng.choice(["eyes", "mouth", "eyes_and_mouth"])
-
-        if mode in ("eyes", "eyes_and_mouth"):
-            ey = int(h * py_rng.uniform(0.32, 0.42))
-            rx = int(w * py_rng.uniform(0.11, 0.16))
-            ry = int(h * py_rng.uniform(0.06, 0.09))
-            cv2.ellipse(cut_mask, (int(w * 0.33), ey), (rx, ry), 0, 0, 360, 1.0, -1)
-            cv2.ellipse(cut_mask, (int(w * 0.67), ey), (rx, ry), 0, 0, 360, 1.0, -1)
-
-        if mode in ("mouth", "eyes_and_mouth"):
-            my = int(h * py_rng.uniform(0.68, 0.78))
-            mrx = int(w * py_rng.uniform(0.14, 0.22))
-            mry = int(h * py_rng.uniform(0.07, 0.11))
-            cv2.ellipse(cut_mask, (int(w * 0.50), my), (mrx, mry), 0, 0, 360, 1.0, -1)
-
-        out_img = self._feather_blend(spoof_img, real_img, cut_mask)
-        pix_mask = cv2.resize(
-            cut_mask, (self.mask_size, self.mask_size), interpolation=cv2.INTER_AREA
-        )
-        return out_img, np.clip(pix_mask, 0.0, 1.0).astype(np.float32)
-
     def apply_sunglass_or_mask_occlusion(
         self, img: np.ndarray, py_rng: Any = random
     ) -> np.ndarray:
         """Apply synthetic sunglasses (dark band) or face mask (bright lower block).
 
-        Shared by both bona fide and spoof samples during training so the model
+        Applied symmetrically to both bona fide and spoof samples so the model
         does not learn a spurious shortcut 'occlusion => spoof'.
         """
         h, w = img.shape[:2]
@@ -651,42 +607,6 @@ class IRSpoofAugmentor:
             x2 = int(w * py_rng.uniform(0.80, 0.86))
             out_img[y1:y2, x1:x2] = py_rng.randint(150, 230)
         return out_img
-
-    def synthesize_partial_occlusion(
-        self,
-        spoof_img: np.ndarray,
-        real_img: np.ndarray,
-        py_rng: Any = random,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Synthesize half-face splice or sunglasses/mask-covered partial attack."""
-        h, w = spoof_img.shape[:2]
-        variant = py_rng.choice(
-            ["lower_spoof", "upper_spoof", "left_spoof", "sunglass_mask"]
-        )
-
-        if variant == "lower_spoof":
-            split_y = int(h * py_rng.uniform(0.45, 0.62))
-            real_region = np.zeros((h, w), dtype=np.float32)
-            real_region[:split_y, :] = 1.0
-            out_img = self._feather_blend(spoof_img, real_img, real_region)
-        elif variant == "upper_spoof":
-            split_y = int(h * py_rng.uniform(0.40, 0.56))
-            real_region = np.zeros((h, w), dtype=np.float32)
-            real_region[split_y:, :] = 1.0
-            out_img = self._feather_blend(spoof_img, real_img, real_region)
-        elif variant == "left_spoof":
-            split_x = int(w * py_rng.uniform(0.42, 0.58))
-            real_region = np.zeros((h, w), dtype=np.float32)
-            real_region[:, split_x:] = 1.0
-            out_img = self._feather_blend(spoof_img, real_img, real_region)
-        else:
-            out_img = self.apply_sunglass_or_mask_occlusion(spoof_img, py_rng=py_rng)
-            real_region = np.zeros((h, w), dtype=np.float32)
-
-        pix_mask = cv2.resize(
-            real_region, (self.mask_size, self.mask_size), interpolation=cv2.INTER_AREA
-        )
-        return out_img, np.clip(pix_mask, 0.0, 1.0).astype(np.float32)
 
     def apply_replay_screen_artifacts(
         self, img: np.ndarray, py_rng: Any = random
@@ -786,25 +706,11 @@ class IRSpoofAugmentor:
         shade = 1.0 + py_rng.uniform(0.12, 0.28) * (1.0 - np.clip(dist, 0.0, 1.0) ** 2)
         return np.clip(out * shade, 0, 255).astype(np.uint8)
 
-    def _resolve_donor(
-        self,
-        paired_real_img: Union[None, np.ndarray, Callable[[], Optional[np.ndarray]]],
-    ) -> Optional[np.ndarray]:
-        donor_img = paired_real_img() if callable(paired_real_img) else paired_real_img
-        if donor_img is None:
-            return None
-        return cv2.resize(
-            donor_img, (self.input_size, self.input_size), interpolation=cv2.INTER_AREA
-        )
-
     def __call__(
         self,
         ir_img: np.ndarray,
         label: int,
         attack_type: str,
-        paired_real_img: Union[
-            None, np.ndarray, Callable[[], Optional[np.ndarray]]
-        ] = None,
         is_train: bool = True,
         stress_eval: bool = False,
         seed: Optional[int] = None,
@@ -831,23 +737,15 @@ class IRSpoofAugmentor:
                 return img, pix_mask, 0, "real"
 
             atk = attack_type
-            donor = (
-                self._resolve_donor(paired_real_img)
-                if atk in ("cutout_mask", "partial_occlusion")
-                else None
-            )
-            if atk == "cutout_mask" and donor is not None:
-                img, pix_mask = self.synthesize_cutout_mask(img, donor, py_rng=py_rng)
-            elif atk == "partial_occlusion" and donor is not None:
-                img, pix_mask = self.synthesize_partial_occlusion(
-                    img, donor, py_rng=py_rng
-                )
-            else:
-                pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
-                if atk == "replay_screen":
-                    img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
-                elif atk == "print_curved":
-                    img = self.apply_curved_paper_shading(img, py_rng=py_rng)
+            pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
+            if atk == "replay_screen":
+                img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
+            elif atk == "print_curved":
+                img = self.apply_curved_paper_shading(img, py_rng=py_rng)
+            elif atk == "print_flat":
+                img = self.apply_print_artifacts(img, py_rng=py_rng)
+            elif atk == "mask_3d":
+                img = self.apply_3d_mask_artifacts(img, py_rng=py_rng)
 
             if py_rng.random() < self.p_ir_illum:
                 img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
@@ -856,40 +754,25 @@ class IRSpoofAugmentor:
         if py_rng.random() < 0.5:
             img = cv2.flip(img, 1)
 
+        if py_rng.random() < self.p_occlusion:
+            img = self.apply_sunglass_or_mask_occlusion(img, py_rng=py_rng)
+
         if label == 0:
-            if py_rng.random() < self.p_real_occlusion:
-                img = self.apply_sunglass_or_mask_occlusion(img, py_rng=py_rng)
             if py_rng.random() < self.p_ir_illum:
                 img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
             pix_mask = np.ones((self.mask_size, self.mask_size), dtype=np.float32)
             return img, pix_mask, 0, "real"
 
-        r = py_rng.random()
-        donor = (
-            self._resolve_donor(paired_real_img)
-            if r < (self.p_cutout + self.p_partial)
-            else None
-        )
-        # 合成只改变图像内容，返回的攻击类型仍保留样本的真实类型，供分项指标使用
         atk = attack_type
-        if donor is not None and r < self.p_cutout:
-            if py_rng.random() < 0.5:
-                donor = cv2.flip(donor, 1)
-            img, pix_mask = self.synthesize_cutout_mask(img, donor, py_rng=py_rng)
-        elif donor is not None:
-            if py_rng.random() < 0.5:
-                donor = cv2.flip(donor, 1)
-            img, pix_mask = self.synthesize_partial_occlusion(img, donor, py_rng=py_rng)
-        else:
-            pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
-            if atk == "replay_screen" and py_rng.random() < self.p_replay_glare:
-                img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
-            elif atk == "print_curved" and py_rng.random() < self.p_curved_shade:
-                img = self.apply_curved_paper_shading(img, py_rng=py_rng)
-            elif atk == "print_flat" and py_rng.random() < self.p_print_artifacts:
-                img = self.apply_print_artifacts(img, py_rng=py_rng)
-            elif atk == "mask_3d" and py_rng.random() < self.p_mask3d_artifacts:
-                img = self.apply_3d_mask_artifacts(img, py_rng=py_rng)
+        pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
+        if atk == "replay_screen" and py_rng.random() < self.p_replay_glare:
+            img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
+        elif atk == "print_curved" and py_rng.random() < self.p_curved_shade:
+            img = self.apply_curved_paper_shading(img, py_rng=py_rng)
+        elif atk == "print_flat" and py_rng.random() < self.p_print_artifacts:
+            img = self.apply_print_artifacts(img, py_rng=py_rng)
+        elif atk == "mask_3d" and py_rng.random() < self.p_mask3d_artifacts:
+            img = self.apply_3d_mask_artifacts(img, py_rng=py_rng)
 
         if py_rng.random() < self.p_ir_illum:
             img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
@@ -939,12 +822,6 @@ class CASIACeFAIRDataset(Dataset):
         self.augmentor = augmentor or IRSpoofAugmentor(
             input_size=input_size, mask_size=mask_size
         )
-        self.real_indices = [i for i, s in enumerate(self.samples) if s.label == 0]
-        self._real_by_subject: Dict[str, List[int]] = {}
-        for i in self.real_indices:
-            self._real_by_subject.setdefault(
-                self._subject_key(self.samples[i].ir_path), []
-            ).append(i)
         self._epoch = 0
 
     def __len__(self) -> int:
@@ -978,39 +855,14 @@ class CASIACeFAIRDataset(Dataset):
             return self.seed + idx + self._epoch * 100003
         return None
 
-    def _sample_real_donor(
-        self, py_rng: Any = random, subject_key: str = ""
-    ) -> Optional[np.ndarray]:
-        indices = self._real_by_subject.get(subject_key) or self.real_indices
-        if not indices:
-            return None
-        idx = py_rng.choice(indices)
-        try:
-            return self.reader(self.samples[idx].ir_path)
-        except Exception:
-            return None
-
     def __getitem__(self, idx: int):
         sample = self.samples[idx]
         ir_img = self.reader(sample.ir_path)
-
         sample_seed = self._resolve_sample_seed(idx)
-        donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
-        subject_key = self._subject_key(sample.ir_path)
-        donor_loader = (
-            (
-                lambda: self._sample_real_donor(
-                    py_rng=donor_rng, subject_key=subject_key
-                )
-            )
-            if ((self.is_train or self.stress_eval) and sample.label == 1)
-            else None
-        )
         aug_img, pix_mask, label, atk_type = self.augmentor(
             ir_img,
             label=sample.label,
             attack_type=sample.attack_type,
-            paired_real_img=donor_loader,
             is_train=self.is_train,
             stress_eval=self.stress_eval,
             seed=sample_seed,
@@ -1073,7 +925,6 @@ class SyntheticIRCeFADataset(Dataset):
                 self.attack_types.append(atk)
             self.images.append(img)
 
-        self.real_indices = [i for i, y in enumerate(self.labels) if y == 0]
         self._epoch = 0
 
     def __len__(self) -> int:
@@ -1094,17 +945,10 @@ class SyntheticIRCeFADataset(Dataset):
         label = self.labels[idx]
         atk = self.attack_types[idx]
         sample_seed = self._resolve_sample_seed(idx)
-        donor_rng: Any = random.Random(sample_seed) if sample_seed is not None else random
-        donor_loader = (
-            (lambda: self.images[donor_rng.choice(self.real_indices)])
-            if ((self.is_train or self.stress_eval) and label == 1 and self.real_indices)
-            else None
-        )
         aug_img, pix_mask, final_label, final_atk = self.augmentor(
             img,
             label=label,
             attack_type=atk,
-            paired_real_img=donor_loader,
             is_train=self.is_train,
             stress_eval=self.stress_eval,
             seed=sample_seed,
