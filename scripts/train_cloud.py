@@ -42,6 +42,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 from ir_fas.config import IRFASConfig
 from ir_fas.dataset import (
     CASIACeFAIRDataset,
+    CeFASample,
     IRSpoofAugmentor,
     SyntheticIRCeFADataset,
     load_casia_surf_protocol,
@@ -70,6 +71,65 @@ def build_balanced_sampler(labels: List[int]) -> WeightedRandomSampler:
     counts = np.maximum(counts, 1)
     class_weights = 1.0 / counts
     sample_weights = [float(class_weights[y]) for y in labels]
+    return WeightedRandomSampler(
+        weights=sample_weights, num_samples=len(sample_weights), replacement=True
+    )
+
+
+def _sample_balance_group(sample: CeFASample) -> Tuple[int, str]:
+    """Map a sample to (label, balance_subgroup) for domain- & attack-balanced sampling.
+
+    - Bona fide (label=0): balanced across source datasets (e.g. CeFA real vs SURF real)
+      so the model cannot exploit camera-domain shortcuts.
+    - Spoof (label=1): balanced across major attack families (screen, print, 3d_mask, surf_cutout),
+      with fine-grained SURF cutout sub-types balanced inside surf_cutout.
+    """
+    p = sample.ir_path.replace("\\", "/")
+    domain = "surf" if "CASIA_SURF" in p else "cefa"
+    if sample.label == 0:
+        return 0, f"real_{domain}"
+    atk = sample.attack_type
+    if atk.startswith(("01_", "02_", "03_", "04_", "05_", "06_")):
+        return 1, f"surf_cutout:{atk}"
+    return 1, f"spoof:{atk}"
+
+
+def build_attack_balanced_sampler(
+    samples: List[CeFASample],
+) -> WeightedRandomSampler:
+    """Balance 50% Real (split evenly across domains) and 50% Spoof (split evenly across attack families)."""
+    groups = [_sample_balance_group(s) for s in samples]
+    # Count per subgroup
+    sub_counts: Dict[Tuple[int, str], int] = {}
+    for g in groups:
+        sub_counts[g] = sub_counts.get(g, 0) + 1
+
+    # Assign 0.5 total probability mass to Real subgroups (equal per domain)
+    real_subs = [g for g in sub_counts if g[0] == 0]
+    spoof_subs = [g for g in sub_counts if g[0] == 1]
+
+    group_mass: Dict[Tuple[int, str], float] = {}
+    if real_subs:
+        per_real = 0.5 / len(real_subs)
+        for g in real_subs:
+            group_mass[g] = per_real
+
+    # Group spoof subgroups into top-level families (so 3 SURF cutout subtypes share 1 family mass)
+    spoof_families: Dict[str, List[Tuple[int, str]]] = {}
+    for g in spoof_subs:
+        fam = g[1].split(":", 1)[0] if g[1].startswith("surf_cutout:") else g[1]
+        spoof_families.setdefault(fam, []).append(g)
+
+    if spoof_families:
+        per_fam = 0.5 / len(spoof_families)
+        for fam_subs in spoof_families.values():
+            per_sub = per_fam / len(fam_subs)
+            for g in fam_subs:
+                group_mass[g] = per_sub
+
+    sample_weights = [
+        float(group_mass[g] / max(1, sub_counts[g])) for g in groups
+    ]
     return WeightedRandomSampler(
         weights=sample_weights, num_samples=len(sample_weights), replacement=True
     )
@@ -277,11 +337,13 @@ def train(args: argparse.Namespace) -> None:
             is_train=False,
             compute_ft=False,
         )
-        train_sampler = (
-            build_balanced_sampler([s.label for s in train_samples])
-            if args.balanced_sampler
-            else None
-        )
+        if args.attack_balanced_sampler:
+            train_sampler = build_attack_balanced_sampler(train_samples)
+            print("[Sampler] Using domain- & attack-family balanced sampler (50% Real / 50% Spoof across families)")
+        elif args.balanced_sampler:
+            train_sampler = build_balanced_sampler([s.label for s in train_samples])
+        else:
+            train_sampler = None
 
         cross_val_loader = None
         if args.cross_val_surf_root:
@@ -347,8 +409,9 @@ def train(args: argparse.Namespace) -> None:
         dropout_prob=cfg.dropout,
         cdc_theta=cfg.cdc_theta,
         width_mult=cfg.width_mult,
-        include_aux_heads=True,
+        include_aux_heads=(cfg.lambda_ft > 0.0 or cfg.lambda_pix > 0.0),
         include_ft_head=(cfg.lambda_ft > 0.0),
+        include_pix_head=(cfg.lambda_pix > 0.0),
         pix_fusion_alpha=cfg.pix_fusion_alpha,
     ).to(device)
 
@@ -676,6 +739,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--p-mask3d-artifacts", type=float, default=None)
     parser.add_argument("--p-ir-illum", type=float, default=None)
     parser.add_argument("--balanced-sampler", action="store_true")
+    parser.add_argument(
+        "--attack-balanced-sampler",
+        action="store_true",
+        help="按数据源与攻击大类均衡采样（50%% 真人按库均分 + 50%% 假脸按屏幕/打印/3D/挖孔4大类均分）",
+    )
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=None)

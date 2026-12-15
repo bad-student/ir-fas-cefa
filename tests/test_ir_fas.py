@@ -776,6 +776,45 @@ class TestIRFASProject(unittest.TestCase):
         self.assertEqual(stats["loss_ft"], 0.0)
         self.assertTrue(np.isfinite(stats["loss_total"]))
 
+    def test_attack_balanced_sampler_and_disable_all_aux_heads(self):
+        from ir_fas.dataset import CeFASample
+        from train_cloud import build_attack_balanced_sampler
+
+        # Construct imbalanced multi-domain samples: 100 CeFA real, 10 SURF real,
+        # 100 print, 50 screen, 50 mask_3d, 10 surf 04_en_b, 10 surf 05_enm_s
+        samples = (
+            [CeFASample("CASIA_CeFA/r.jpg", 0, "real")] * 100
+            + [CeFASample("CASIA_SURF/r.jpg", 0, "real")] * 10
+            + [CeFASample("CASIA_CeFA/p.jpg", 1, "print_curved")] * 100
+            + [CeFASample("CASIA_CeFA/s.jpg", 1, "replay_screen")] * 50
+            + [CeFASample("CASIA_CeFA/m.jpg", 1, "mask_3d")] * 50
+            + [CeFASample("CASIA_SURF/a.jpg", 1, "04_en_b")] * 10
+            + [CeFASample("CASIA_SURF/b.jpg", 1, "05_enm_s")] * 10
+        )
+        sampler = build_attack_balanced_sampler(samples)
+        w = np.asarray(sampler.weights, dtype=np.float64)
+        # CeFA real mass == SURF real mass == 0.25
+        self.assertAlmostEqual(float(w[:100].sum()), 0.25, places=6)
+        self.assertAlmostEqual(float(w[100:110].sum()), 0.25, places=6)
+        # 4 spoof families each get 0.125 mass
+        self.assertAlmostEqual(float(w[110:210].sum()), 0.125, places=6)
+        self.assertAlmostEqual(float(w[210:260].sum()), 0.125, places=6)
+        self.assertAlmostEqual(float(w[260:310].sum()), 0.125, places=6)
+        self.assertAlmostEqual(float(w[310:330].sum()), 0.125, places=6)
+
+        # Model with both FT and PixBiS disabled should still return (logits, None, None) when return_aux=True
+        model = build_ir_minifas_cdc(
+            input_size=128,
+            include_aux_heads=False,
+            include_ft_head=False,
+            include_pix_head=False,
+        )
+        model.train()
+        logits, ft_pred, pix_logits = model(torch.randn(2, 1, 128, 128), return_aux=True)
+        self.assertEqual(logits.shape, (2, 2))
+        self.assertIsNone(ft_pred)
+        self.assertIsNone(pix_logits)
+
 
 if __name__ == "__main__":
     unittest.main()

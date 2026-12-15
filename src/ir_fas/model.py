@@ -389,6 +389,7 @@ class IRMiniFASNetCDC(nn.Module):
         width_mult: float = 1.0,
         include_aux_heads: bool = True,
         include_ft_head: bool = True,
+        include_pix_head: bool = True,
         pix_fusion_alpha: float = 0.0,
     ) -> None:
         super().__init__()
@@ -402,6 +403,7 @@ class IRMiniFASNetCDC(nn.Module):
         self.cdc_theta = cdc_theta
         self.include_aux_heads = include_aux_heads
         self.include_ft_head = include_ft_head
+        self.include_pix_head = include_pix_head
         self.pix_fusion_alpha = float(pix_fusion_alpha)
 
         if width_mult != 1.0:
@@ -535,8 +537,10 @@ class IRMiniFASNetCDC(nn.Module):
                 if include_ft_head
                 else None
             )
-            self.pix_head: Optional[PixBiSHead] = PixBiSHead(
-                in_channels=stage2_channels
+            self.pix_head: Optional[PixBiSHead] = (
+                PixBiSHead(in_channels=stage2_channels)
+                if include_pix_head
+                else None
             )
         else:
             self.ft_generator = None
@@ -599,6 +603,9 @@ class IRMiniFASNetCDC(nn.Module):
                 self.pix_head(feat_stage2) if self.pix_head is not None else None
             )
             return cls_logits, ft_pred, pix_logits
+
+        if not torch.jit.is_tracing() and return_aux:
+            return cls_logits, None, None
 
         if self.pix_fusion_alpha > 0.0 and self.pix_head is not None:
             pix_map = self.pix_head(feat_stage2)
@@ -676,6 +683,7 @@ def build_ir_minifas_cdc(
     width_mult: float = 1.0,
     include_aux_heads: bool = True,
     include_ft_head: bool = True,
+    include_pix_head: bool = True,
     pix_fusion_alpha: float = 0.0,
 ) -> IRMiniFASNetCDC:
     """Factory function for IR-MiniFASNet-CDC."""
@@ -690,6 +698,7 @@ def build_ir_minifas_cdc(
         width_mult=width_mult,
         include_aux_heads=include_aux_heads,
         include_ft_head=include_ft_head,
+        include_pix_head=include_pix_head,
         pix_fusion_alpha=pix_fusion_alpha,
     )
 
