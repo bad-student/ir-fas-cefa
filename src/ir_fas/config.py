@@ -41,6 +41,8 @@ class IRFASConfig:
     decision_threshold: float = 0.5
     # 部署期 PixBiS 空间分支融合权重（0.0=仅主分类头并剪除 PixBiS；>0 保留 PixBiS 做融合）
     pix_fusion_alpha: float = 0.0
+    # 前景安全 CLAHE 对比度增强（训练与推理需保持一致，导出时写入 ONNX 元数据）
+    use_clahe: bool = False
 
     # Physics-inspired IR augmentation probabilities
     p_occlusion: float = 0.15
@@ -49,6 +51,8 @@ class IRFASConfig:
     p_print_artifacts: float = 0.60
     p_mask3d_artifacts: float = 0.60
     p_ir_illum: float = 0.70
+    p_eye_cutout: float = 0.0
+    p_real_glare_blur: float = 0.0
 
     # Dataset settings ("cefa": 1=Real,0=Spoof -> mapped to 0=Real,1=Spoof)
     label_mode: str = "cefa"

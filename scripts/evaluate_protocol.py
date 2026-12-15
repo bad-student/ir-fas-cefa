@@ -113,7 +113,7 @@ def _infer_onnx_scores(
     images: Sequence[np.ndarray],
     input_size: int = 128,
     threshold: Optional[float] = None,
-    use_clahe: bool = False,
+    use_clahe: Optional[bool] = None,
 ) -> Tuple[np.ndarray, float, float]:
     predictor = IRLivenessONNXPredictor(
         onnx_path=onnx_path,
@@ -449,7 +449,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--input-size", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--threshold", type=float, default=None)
-    parser.add_argument("--clahe", action="store_true")
+    parser.add_argument(
+        "--clahe",
+        action="store_true",
+        default=None,
+        help="强制开启前景 CLAHE（缺省自动读取 ONNX 元数据 use_clahe）",
+    )
     parser.add_argument(
         "--output-json",
         type=str,

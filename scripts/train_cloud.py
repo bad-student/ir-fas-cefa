@@ -66,13 +66,17 @@ def seed_worker(worker_id: int) -> None:
     random.seed(worker_seed)
 
 
-def build_balanced_sampler(labels: List[int]) -> WeightedRandomSampler:
+def build_balanced_sampler(
+    labels: List[int],
+    num_samples: Optional[int] = None,
+) -> WeightedRandomSampler:
     counts = np.bincount(labels, minlength=2)
     counts = np.maximum(counts, 1)
     class_weights = 1.0 / counts
     sample_weights = [float(class_weights[y]) for y in labels]
+    n_draw = int(num_samples) if (num_samples and num_samples > 0) else len(sample_weights)
     return WeightedRandomSampler(
-        weights=sample_weights, num_samples=len(sample_weights), replacement=True
+        weights=sample_weights, num_samples=n_draw, replacement=True
     )
 
 
@@ -96,6 +100,7 @@ def _sample_balance_group(sample: CeFASample) -> Tuple[int, str]:
 
 def build_attack_balanced_sampler(
     samples: List[CeFASample],
+    num_samples: Optional[int] = None,
 ) -> WeightedRandomSampler:
     """Balance 50% Real (split evenly across domains) and 50% Spoof (split evenly across attack families)."""
     groups = [_sample_balance_group(s) for s in samples]
@@ -130,8 +135,9 @@ def build_attack_balanced_sampler(
     sample_weights = [
         float(group_mass[g] / max(1, sub_counts[g])) for g in groups
     ]
+    n_draw = int(num_samples) if (num_samples and num_samples > 0) else len(sample_weights)
     return WeightedRandomSampler(
-        weights=sample_weights, num_samples=len(sample_weights), replacement=True
+        weights=sample_weights, num_samples=n_draw, replacement=True
     )
 
 
@@ -159,6 +165,14 @@ def compute_selection_score(
 
     v_auc = float(val_metrics["roc_auc"])
     v_bp5 = float(val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"])
+    v_bp5_max = float(val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_max"])
+    if select_metric == "val_worst_composite":
+        score = 0.35 * v_auc + 0.35 * (1.0 - v_bp5) + 0.30 * (1.0 - v_bp5_max)
+        return (
+            score,
+            f"val_worst_composite={score:.4f} "
+            f"(AUC={v_auc:.4f}, APCER@BP5%={v_bp5*100:.2f}%, APCER_max@BP5%={v_bp5_max*100:.2f}%)",
+        )
     score = 0.5 * v_auc + 0.5 * (1.0 - v_bp5)
     return (
         score,
@@ -235,12 +249,15 @@ def train(args: argparse.Namespace) -> None:
         "label_smoothing",
         "decision_threshold",
         "pix_fusion_alpha",
+        "use_clahe",
         "p_occlusion",
         "p_replay_glare",
         "p_curved_shade",
         "p_print_artifacts",
         "p_mask3d_artifacts",
         "p_ir_illum",
+        "p_eye_cutout",
+        "p_real_glare_blur",
         "label_mode",
         "seed",
     ):
@@ -319,6 +336,9 @@ def train(args: argparse.Namespace) -> None:
             p_print_artifacts=cfg.p_print_artifacts,
             p_mask3d_artifacts=cfg.p_mask3d_artifacts,
             p_ir_illum=cfg.p_ir_illum,
+            p_eye_cutout=cfg.p_eye_cutout,
+            p_real_glare_blur=cfg.p_real_glare_blur,
+            use_clahe=cfg.use_clahe,
         )
         use_ft = cfg.lambda_ft > 0.0
         train_ds = CASIACeFAIRDataset(
@@ -329,6 +349,7 @@ def train(args: argparse.Namespace) -> None:
             seed=cfg.seed,
             augmentor=augmentor,
             compute_ft=use_ft,
+            use_clahe=cfg.use_clahe,
         )
         val_ds = CASIACeFAIRDataset(
             val_samples,
@@ -336,12 +357,21 @@ def train(args: argparse.Namespace) -> None:
             mask_size=cfg.mask_size,
             is_train=False,
             compute_ft=False,
+            use_clahe=cfg.use_clahe,
         )
         if args.attack_balanced_sampler:
-            train_sampler = build_attack_balanced_sampler(train_samples)
-            print("[Sampler] Using domain- & attack-family balanced sampler (50% Real / 50% Spoof across families)")
+            train_sampler = build_attack_balanced_sampler(
+                train_samples, num_samples=args.max_samples_per_epoch
+            )
+            print(
+                f"[Sampler] Using domain- & attack-family balanced sampler "
+                f"(num_samples={len(train_sampler)}/epoch)"
+            )
         elif args.balanced_sampler:
-            train_sampler = build_balanced_sampler([s.label for s in train_samples])
+            train_sampler = build_balanced_sampler(
+                [s.label for s in train_samples],
+                num_samples=args.max_samples_per_epoch,
+            )
         else:
             train_sampler = None
 
@@ -368,6 +398,7 @@ def train(args: argparse.Namespace) -> None:
                 mask_size=cfg.mask_size,
                 is_train=False,
                 compute_ft=False,
+                use_clahe=cfg.use_clahe,
             )
             cross_val_loader = DataLoader(
                 cross_val_ds,
@@ -541,12 +572,13 @@ def train(args: argparse.Namespace) -> None:
         cur_lr = optimizer.param_groups[0]["lr"]
 
         val_bp5 = val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"]
+        val_bp5_max = val_metrics["apcer_at_bpcer"]["bpcer=0.05"]["apcer_max"]
         msg = (
             f"Epoch [{epoch + 1:02d}/{cfg.epochs:02d}] ({elapsed:.1f}s) | LR={cur_lr:.2e} | "
             f"Loss={avg_train['loss_total']:.4f} (cls={avg_train['loss_cls']:.4f}, "
             f"pix={avg_train['loss_pix']:.4f}, ft={avg_train['loss_ft']:.4f}) | "
-            f"CeFA Val AUC={val_metrics['roc_auc']:.4f} EER={val_metrics['eer']*100:.2f}% "
-            f"APCER@BP5%={val_bp5*100:.2f}%"
+            f"Val AUC={val_metrics['roc_auc']:.4f} EER={val_metrics['eer']*100:.2f}% "
+            f"APCER@BP5%={val_bp5*100:.2f}% (max={val_bp5_max*100:.2f}%)"
         )
         if cross_metrics is not None:
             c_bp1 = cross_metrics["apcer_at_bpcer"]["bpcer=0.01"]["apcer_overall"]
@@ -699,8 +731,9 @@ def parse_args() -> argparse.Namespace:
             "cross_auc",
             "cross_apcer_at_bpcer5",
             "val_composite",
+            "val_worst_composite",
         ],
-        help="选模指标；传入 --cross-val-surf-root 时默认 cross_composite (AUC + 1-APCER@BPCER5%%)",
+        help="选模指标；val_worst_composite 同时约束 AUC、整体 APCER@BP5%% 与最差攻击 APCER_max@BP5%%",
     )
     parser.add_argument(
         "--label-mode", type=str, default=None, choices=["cefa", "repo", "auto"]
@@ -732,12 +765,36 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="部署期 PixBiS 空间融合权重 [0, 1]（0.0=仅主分类头；0.5=主分类与16x16网格各占50%%）",
     )
+    parser.add_argument(
+        "--use-clahe",
+        action="store_true",
+        default=None,
+        help="开启前景安全 CLAHE 对比度增强（训练、验证与导出 ONNX 元数据自动同步）",
+    )
     parser.add_argument("--p-occlusion", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)
     parser.add_argument("--p-curved-shade", type=float, default=None)
     parser.add_argument("--p-print-artifacts", type=float, default=None)
     parser.add_argument("--p-mask3d-artifacts", type=float, default=None)
     parser.add_argument("--p-ir-illum", type=float, default=None)
+    parser.add_argument(
+        "--p-eye-cutout",
+        type=float,
+        default=None,
+        help="合成「仅挖眼+无鼻梁高光」纸面具的概率（默认 0.0，推荐 0.35）",
+    )
+    parser.add_argument(
+        "--p-real-glare-blur",
+        type=float,
+        default=None,
+        help="真人鲁棒性增强概率：模拟眼镜反光/暗灰模糊，降低误拒（默认 0.0，推荐 0.30）",
+    )
+    parser.add_argument(
+        "--max-samples-per-epoch",
+        type=int,
+        default=None,
+        help="配合均衡采样器限制每 epoch 抽样总数（如 80000，抑制冗余帧过拟合并提速）",
+    )
     parser.add_argument("--balanced-sampler", action="store_true")
     parser.add_argument(
         "--attack-balanced-sampler",

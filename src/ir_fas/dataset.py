@@ -15,6 +15,8 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from ir_fas.preprocess import apply_foreground_clahe
+
 ATTACK_CATEGORIES = (
     "real",
     "print_flat",
@@ -576,6 +578,9 @@ class IRSpoofAugmentor:
         p_print_artifacts: float = 0.60,
         p_mask3d_artifacts: float = 0.60,
         p_ir_illum: float = 0.70,
+        p_eye_cutout: float = 0.0,
+        p_real_glare_blur: float = 0.0,
+        use_clahe: bool = False,
     ) -> None:
         self.input_size = input_size
         self.mask_size = mask_size
@@ -585,6 +590,9 @@ class IRSpoofAugmentor:
         self.p_print_artifacts = p_print_artifacts
         self.p_mask3d_artifacts = p_mask3d_artifacts
         self.p_ir_illum = p_ir_illum
+        self.p_eye_cutout = p_eye_cutout
+        self.p_real_glare_blur = p_real_glare_blur
+        self.use_clahe = use_clahe
 
     def apply_sunglass_or_mask_occlusion(
         self, img: np.ndarray, py_rng: Any = random
@@ -708,6 +716,105 @@ class IRSpoofAugmentor:
         shade = 1.0 + py_rng.uniform(0.12, 0.28) * (1.0 - np.clip(dist, 0.0, 1.0) ** 2)
         return np.clip(out * shade, 0, 255).astype(np.uint8)
 
+    def apply_eye_cutout_synthesis(
+        self,
+        spoof_img: np.ndarray,
+        real_donor: np.ndarray,
+        py_rng: Any = random,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """合成「仅挖眼 + 无鼻梁反光」纸面具：把真人眼部贴到打印纸假脸上并生成局部像素掩码。"""
+        h, w = spoof_img.shape[:2]
+        donor = cv2.resize(real_donor, (w, h), interpolation=cv2.INTER_AREA)
+        if py_rng.random() < 0.5:
+            donor = cv2.flip(donor, 1)
+
+        spoof_f = spoof_img.astype(np.float32)
+        donor_f = donor.astype(np.float32)
+
+        # 温和压低纸面鼻梁尖锐高光，避免模型依赖「高光=假脸」捷径
+        fg_spoof = spoof_f > 5.0
+        if fg_spoof.any():
+            p92 = float(np.percentile(spoof_f[fg_spoof], 92))
+            spoof_f = np.minimum(spoof_f, p92 + (spoof_f - p92) * 0.25)
+
+        # 对齐眼带局部亮度，避免贴片产生生硬亮度阶跃
+        y_band1, y_band2 = int(h * 0.28), int(h * 0.48)
+        s_band = spoof_f[y_band1:y_band2, :]
+        d_band = donor_f[y_band1:y_band2, :]
+        s_fg = s_band[s_band > 5.0]
+        d_fg = d_band[d_band > 5.0]
+        if s_fg.size > 16 and d_fg.size > 16:
+            gain = float(np.clip(s_fg.mean() / max(float(d_fg.mean()), 8.0), 0.65, 1.45))
+            donor_f = np.clip(donor_f * gain, 0.0, 255.0)
+
+        # 生成左右眼椭圆挖孔掩码
+        eye_mask = np.zeros((h, w), dtype=np.float32)
+        cy_base = py_rng.uniform(0.35, 0.42) * h
+        rx = max(4, int(round(py_rng.uniform(0.085, 0.13) * w)))
+        ry = max(3, int(round(py_rng.uniform(0.045, 0.08) * h)))
+        lx = int(round(py_rng.uniform(0.29, 0.36) * w))
+        rx_c = int(round(py_rng.uniform(0.64, 0.71) * w))
+        ly = int(round(cy_base + py_rng.uniform(-0.02, 0.02) * h))
+        ry_c = int(round(cy_base + py_rng.uniform(-0.02, 0.02) * h))
+
+        cv2.ellipse(eye_mask, (lx, ly), (rx, ry), 0, 0, 360, 1.0, -1)
+        cv2.ellipse(eye_mask, (rx_c, ry_c), (rx, ry), 0, 0, 360, 1.0, -1)
+
+        # 轻微纸缘暗影环（模拟纸张厚度遮光）+ 柔和羽化
+        dilated = cv2.dilate(eye_mask, np.ones((5, 5), dtype=np.uint8), iterations=1)
+        rim = np.clip(dilated - eye_mask, 0.0, 1.0)
+        soft_mask = cv2.GaussianBlur(eye_mask, (5, 5), 1.0)
+
+        rim_darken = 1.0 - rim * py_rng.uniform(0.08, 0.18)
+        blended = soft_mask * donor_f + (1.0 - soft_mask) * (spoof_f * rim_darken)
+        if fg_spoof.any() and not fg_spoof.all():
+            blended = np.where(fg_spoof, blended, 0.0)
+
+        pix_mask = cv2.resize(
+            soft_mask, (self.mask_size, self.mask_size), interpolation=cv2.INTER_AREA
+        ).astype(np.float32)
+        return np.clip(blended, 0, 255).astype(np.uint8), np.clip(pix_mask, 0.0, 1.0)
+
+    def apply_real_glare_or_lowres(
+        self, img: np.ndarray, py_rng: Any = random
+    ) -> np.ndarray:
+        """真人鲁棒性增强：模拟眼镜反光点、暗灰低对比度或低清模糊，减少误拒。"""
+        h, w = img.shape[:2]
+        out = img.astype(np.float32)
+        fg_mask = out > 5.0
+        mode = py_rng.random()
+
+        if mode < 0.5:
+            # 模拟眼镜片红外反光亮点，破除「有亮点=假脸」的误判
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            for _ in range(py_rng.randint(1, 2)):
+                cx = py_rng.uniform(0.24 * w, 0.76 * w)
+                cy = py_rng.uniform(0.28 * h, 0.46 * h)
+                sx = py_rng.uniform(1.8, 4.5)
+                sy = py_rng.uniform(1.8, 4.5)
+                amp = py_rng.uniform(70.0, 150.0)
+                out += amp * np.exp(
+                    -(((xx - cx) ** 2) / (2 * sx**2) + ((yy - cy) ** 2) / (2 * sy**2))
+                )
+        else:
+            # 模拟暗灰低对比度 + 低分辨率块状模糊（对应 SURF 误拒真人）
+            if py_rng.random() < 0.7:
+                out = out * py_rng.uniform(0.50, 0.80)
+            if py_rng.random() < 0.7:
+                small = py_rng.randint(40, 76)
+                tmp = cv2.resize(
+                    np.clip(out, 0, 255).astype(np.uint8),
+                    (small, small),
+                    interpolation=cv2.INTER_AREA,
+                )
+                out = cv2.resize(tmp, (w, h), interpolation=cv2.INTER_LINEAR).astype(
+                    np.float32
+                )
+
+        if fg_mask.any() and not fg_mask.all():
+            out = np.where(fg_mask, out, 0.0)
+        return np.clip(out, 0, 255).astype(np.uint8)
+
     def __call__(
         self,
         ir_img: np.ndarray,
@@ -716,12 +823,15 @@ class IRSpoofAugmentor:
         is_train: bool = True,
         stress_eval: bool = False,
         seed: Optional[int] = None,
+        real_donor_img: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, int, str]:
         img = cv2.resize(
             ir_img, (self.input_size, self.input_size), interpolation=cv2.INTER_AREA
         )
 
         if not is_train and not stress_eval:
+            if self.use_clahe:
+                img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
             fill_val = 1.0 if label == 0 else 0.0
             pix_mask = np.full(
                 (self.mask_size, self.mask_size), fill_val, dtype=np.float32
@@ -735,6 +845,8 @@ class IRSpoofAugmentor:
             if label == 0:
                 if py_rng.random() < self.p_ir_illum:
                     img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
+                if self.use_clahe:
+                    img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
                 pix_mask = np.ones((self.mask_size, self.mask_size), dtype=np.float32)
                 return img, pix_mask, 0, "real"
 
@@ -751,6 +863,8 @@ class IRSpoofAugmentor:
 
             if py_rng.random() < self.p_ir_illum:
                 img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
+            if self.use_clahe:
+                img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
             return img, pix_mask, 1, atk
 
         if py_rng.random() < 0.5:
@@ -760,14 +874,27 @@ class IRSpoofAugmentor:
             img = self.apply_sunglass_or_mask_occlusion(img, py_rng=py_rng)
 
         if label == 0:
+            if self.p_real_glare_blur > 0.0 and py_rng.random() < self.p_real_glare_blur:
+                img = self.apply_real_glare_or_lowres(img, py_rng=py_rng)
             if py_rng.random() < self.p_ir_illum:
                 img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
+            if self.use_clahe:
+                img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
             pix_mask = np.ones((self.mask_size, self.mask_size), dtype=np.float32)
             return img, pix_mask, 0, "real"
 
         atk = attack_type
         pix_mask = np.zeros((self.mask_size, self.mask_size), dtype=np.float32)
-        if atk == "replay_screen" and py_rng.random() < self.p_replay_glare:
+        if (
+            real_donor_img is not None
+            and self.p_eye_cutout > 0.0
+            and atk in ("print_curved", "print_flat", "04_en_b", "05_enm_s", "06_enm_b")
+            and py_rng.random() < self.p_eye_cutout
+        ):
+            img, pix_mask = self.apply_eye_cutout_synthesis(
+                img, real_donor_img, py_rng=py_rng
+            )
+        elif atk == "replay_screen" and py_rng.random() < self.p_replay_glare:
             img = self.apply_replay_screen_artifacts(img, py_rng=py_rng)
         elif atk == "print_curved" and py_rng.random() < self.p_curved_shade:
             img = self.apply_curved_paper_shading(img, py_rng=py_rng)
@@ -778,6 +905,8 @@ class IRSpoofAugmentor:
 
         if py_rng.random() < self.p_ir_illum:
             img = self.apply_ir_illumination_jitter(img, py_rng=py_rng, np_rng=np_rng)
+        if self.use_clahe:
+            img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
 
         return img, pix_mask, 1, atk
 
@@ -819,6 +948,7 @@ class CASIACeFAIRDataset(Dataset):
         augmentor: Optional[IRSpoofAugmentor] = None,
         reader: Callable[[str], np.ndarray] = read_ir_grayscale,
         compute_ft: bool = True,
+        use_clahe: bool = False,
     ) -> None:
         self.samples = list(samples)
         self.input_size = input_size
@@ -829,8 +959,11 @@ class CASIACeFAIRDataset(Dataset):
         self.reader = reader
         self.compute_ft = compute_ft
         self.augmentor = augmentor or IRSpoofAugmentor(
-            input_size=input_size, mask_size=mask_size
+            input_size=input_size, mask_size=mask_size, use_clahe=use_clahe
         )
+        self._real_indices: List[int] = [
+            i for i, s in enumerate(self.samples) if s.label == 0
+        ]
         self._epoch = 0
 
     def __len__(self) -> int:
@@ -868,6 +1001,21 @@ class CASIACeFAIRDataset(Dataset):
         sample = self.samples[idx]
         ir_img = self.reader(sample.ir_path)
         sample_seed = self._resolve_sample_seed(idx)
+        real_donor_img: Optional[np.ndarray] = None
+        if (
+            self.is_train
+            and sample.label == 1
+            and sample.attack_type
+            in ("print_curved", "print_flat", "04_en_b", "05_enm_s", "06_enm_b")
+            and self.augmentor.p_eye_cutout > 0.0
+            and self._real_indices
+        ):
+            donor_rng = random.Random(
+                (sample_seed + 7919) if sample_seed is not None else None
+            )
+            donor_idx = donor_rng.choice(self._real_indices)
+            real_donor_img = self.reader(self.samples[donor_idx].ir_path)
+
         aug_img, pix_mask, label, atk_type = self.augmentor(
             ir_img,
             label=sample.label,
@@ -875,6 +1023,7 @@ class CASIACeFAIRDataset(Dataset):
             is_train=self.is_train,
             stress_eval=self.stress_eval,
             seed=sample_seed,
+            real_donor_img=real_donor_img,
         )
         return _prepare_sample_tensors(
             aug_img,

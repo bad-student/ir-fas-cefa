@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from ir_fas.preprocess import apply_foreground_clahe
+
 
 def preprocess_ir_face(
     ir_face: np.ndarray,
@@ -30,8 +32,7 @@ def preprocess_ir_face(
 
     resized = cv2.resize(ir_face, (input_size, input_size), interpolation=cv2.INTER_AREA)
     if use_clahe:
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        resized = clahe.apply(resized)
+        resized = apply_foreground_clahe(resized, clip_limit=2.0, tile_grid_size=(8, 8))
 
     norm = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
     return norm[None, :, :]
@@ -45,12 +46,11 @@ class IRLivenessONNXPredictor:
         onnx_path: str,
         input_size: int = 128,
         threshold: Optional[float] = None,
-        use_clahe: bool = False,
+        use_clahe: Optional[bool] = None,
         providers: Optional[Sequence[str]] = None,
     ) -> None:
         self.onnx_path = onnx_path
         self.input_size = input_size
-        self.use_clahe = use_clahe
 
         available = set(ort.get_available_providers())
         if providers:
@@ -69,6 +69,17 @@ class IRLivenessONNXPredictor:
         )
         self.input_name = self.session.get_inputs()[0].name
         self.threshold = self._resolve_threshold(threshold)
+        self.use_clahe = self._resolve_use_clahe(use_clahe)
+
+    def _resolve_use_clahe(self, use_clahe: Optional[bool]) -> bool:
+        """确定是否启用前景 CLAHE：显式参数 > ONNX 元数据 use_clahe > False。"""
+        if use_clahe is not None:
+            return bool(use_clahe)
+        meta = self.session.get_modelmeta().custom_metadata_map or {}
+        raw = meta.get("use_clahe")
+        if raw is not None:
+            return raw.strip().lower() in ("1", "true", "yes")
+        return False
 
     def _resolve_threshold(self, threshold: Optional[float]) -> float:
         """确定判决阈值：显式参数 > ONNX 元数据 decision_threshold > 0.5。"""
@@ -141,7 +152,12 @@ def main() -> None:
         default=None,
         help="判决阈值；缺省时读取 ONNX 元数据 decision_threshold，最后回退 0.5",
     )
-    parser.add_argument("--clahe", action="store_true")
+    parser.add_argument(
+        "--clahe",
+        action="store_true",
+        default=None,
+        help="强制开启前景 CLAHE（缺省自动读取 ONNX 元数据 use_clahe）",
+    )
     args = parser.parse_args()
 
     predictor = IRLivenessONNXPredictor(

@@ -27,6 +27,7 @@ if str(PROJECT_ROOT / "src") not in sys.path:
 
 from ir_fas.dataset import is_ir_modality_path, read_ir_grayscale
 from ir_fas.model import IRMiniFASNetCDC, build_ir_minifas_cdc, summarize_edge_budget
+from ir_fas.preprocess import apply_foreground_clahe
 
 
 def load_trained_model(
@@ -106,6 +107,7 @@ def export_deploy_onnx(
     decision_threshold: Optional[float] = None,
     temperature: Optional[float] = None,
     pix_fusion_alpha: Optional[float] = None,
+    use_clahe: Optional[bool] = None,
 ) -> str:
     import onnx
 
@@ -144,6 +146,7 @@ def export_deploy_onnx(
         decision_threshold,
         temperature=temperature,
         pix_fusion_alpha=pix_fusion_alpha,
+        use_clahe=use_clahe,
     )
     return output_path
 
@@ -153,8 +156,9 @@ def _write_onnx_metadata(
     decision_threshold: Optional[float],
     temperature: Optional[float] = None,
     pix_fusion_alpha: Optional[float] = None,
+    use_clahe: Optional[bool] = None,
 ) -> None:
-    """把判决阈值、校准温度与 PixBiS 融合权重写入 ONNX 元数据，供端侧推理与评测读取。"""
+    """把判决阈值、校准温度、PixBiS 融合权重与预处理开关写入 ONNX 元数据。"""
     props: Dict[str, str] = {}
     if decision_threshold is not None:
         props["decision_threshold"] = f"{float(decision_threshold):.6f}"
@@ -162,6 +166,8 @@ def _write_onnx_metadata(
         props["temperature"] = f"{float(temperature):.6f}"
     if pix_fusion_alpha is not None:
         props["pix_fusion_alpha"] = f"{float(pix_fusion_alpha):.6f}"
+    if use_clahe is not None:
+        props["use_clahe"] = "1" if use_clahe else "0"
     if not props:
         return
     import onnx
@@ -172,7 +178,10 @@ def _write_onnx_metadata(
 
 
 def _collect_calibration_arrays(
-    calib_dir: Optional[str], input_size: int, max_samples: int = 200
+    calib_dir: Optional[str],
+    input_size: int,
+    max_samples: int = 200,
+    use_clahe: bool = False,
 ) -> List[np.ndarray]:
     arrays: List[np.ndarray] = []
     if calib_dir and os.path.isdir(calib_dir):
@@ -191,6 +200,8 @@ def _collect_calibration_arrays(
         for p in paths[:max_samples]:
             img = read_ir_grayscale(str(p))
             img = cv2.resize(img, (input_size, input_size), interpolation=cv2.INTER_AREA)
+            if use_clahe:
+                img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
             arr = ((img.astype(np.float32) / 255.0 - 0.5) / 0.5)[None, None, :, :]
             arrays.append(arr)
     if not arrays:
@@ -210,6 +221,7 @@ def quantize_onnx_int8(
     decision_threshold: Optional[float] = None,
     temperature: Optional[float] = None,
     pix_fusion_alpha: Optional[float] = None,
+    use_clahe: Optional[bool] = None,
 ) -> str:
     from onnxruntime.quantization import (
         CalibrationDataReader,
@@ -233,7 +245,9 @@ def quantize_onnx_int8(
             print(f"[Warning] ONNX quant_pre_process skipped: {exc}")
 
         if quant_mode == "static":
-            calib_arrays = _collect_calibration_arrays(calib_dir, input_size)
+            calib_arrays = _collect_calibration_arrays(
+                calib_dir, input_size, use_clahe=bool(use_clahe)
+            )
 
             class IRCalibReader(CalibrationDataReader):
                 def __init__(self, data: List[np.ndarray]):
@@ -262,6 +276,7 @@ def quantize_onnx_int8(
         decision_threshold,
         temperature=temperature,
         pix_fusion_alpha=pix_fusion_alpha,
+        use_clahe=use_clahe,
     )
     return int8_onnx_path
 
@@ -332,6 +347,7 @@ def main() -> None:
         temperature=temperature, pix_fusion_alpha=pix_alpha
     )
     decision_threshold = float(ckpt_cfg.get("decision_threshold", 0.5))
+    use_clahe = bool(ckpt_cfg.get("use_clahe", False))
 
     max_diff = verify_reparameterization_equivalence(
         train_model,
@@ -348,7 +364,9 @@ def main() -> None:
     print(
         f"[Edge Budget] Params: {budget['params_M']:.2f}M | MACs: {budget['macs_M']:.2f}M"
     )
-    print(f"[Threshold] decision_threshold={decision_threshold:.4f} 将写入 ONNX 元数据")
+    print(
+        f"[Metadata] decision_threshold={decision_threshold:.4f}, use_clahe={use_clahe} 将写入 ONNX 元数据"
+    )
 
     export_deploy_onnx(
         deploy_model,
@@ -357,6 +375,7 @@ def main() -> None:
         decision_threshold=decision_threshold,
         temperature=temperature,
         pix_fusion_alpha=pix_alpha,
+        use_clahe=use_clahe,
     )
     fp32_kb = os.path.getsize(args.output_onnx) / 1024.0
     print(f"[OK] FP32 ONNX exported: {args.output_onnx} ({fp32_kb:.1f} KB)")
@@ -370,6 +389,7 @@ def main() -> None:
         decision_threshold=decision_threshold,
         temperature=temperature,
         pix_fusion_alpha=pix_alpha,
+        use_clahe=use_clahe,
     )
     int8_kb = os.path.getsize(args.output_int8) / 1024.0
     print(
