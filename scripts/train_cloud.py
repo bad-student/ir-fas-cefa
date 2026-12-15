@@ -260,6 +260,7 @@ def train(args: argparse.Namespace) -> None:
             p_mask3d_artifacts=cfg.p_mask3d_artifacts,
             p_ir_illum=cfg.p_ir_illum,
         )
+        use_ft = cfg.lambda_ft > 0.0
         train_ds = CASIACeFAIRDataset(
             train_samples,
             input_size=cfg.input_size,
@@ -267,12 +268,14 @@ def train(args: argparse.Namespace) -> None:
             is_train=True,
             seed=cfg.seed,
             augmentor=augmentor,
+            compute_ft=use_ft,
         )
         val_ds = CASIACeFAIRDataset(
             val_samples,
             input_size=cfg.input_size,
             mask_size=cfg.mask_size,
             is_train=False,
+            compute_ft=False,
         )
         train_sampler = (
             build_balanced_sampler([s.label for s in train_samples])
@@ -302,6 +305,7 @@ def train(args: argparse.Namespace) -> None:
                 input_size=cfg.input_size,
                 mask_size=cfg.mask_size,
                 is_train=False,
+                compute_ft=False,
             )
             cross_val_loader = DataLoader(
                 cross_val_ds,
@@ -344,6 +348,7 @@ def train(args: argparse.Namespace) -> None:
         cdc_theta=cfg.cdc_theta,
         width_mult=cfg.width_mult,
         include_aux_heads=True,
+        include_ft_head=(cfg.lambda_ft > 0.0),
         pix_fusion_alpha=cfg.pix_fusion_alpha,
     ).to(device)
 

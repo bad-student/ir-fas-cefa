@@ -380,6 +380,18 @@ def parse_args() -> argparse.Namespace:
         help="安全锁：运行 --mode final-test 时必须显式传入，防止误把最终测试集用于调参选模",
     )
     parser.add_argument(
+        "--unified-protocol",
+        type=str,
+        default=None,
+        help="阶段 A 统一协议文件路径（如 ./output/stage_a_protocols/stage_a_val.txt 或 stage_a_final_test.txt）",
+    )
+    parser.add_argument(
+        "--datasets-root",
+        type=str,
+        default="./datasets",
+        help="配合 --unified-protocol 使用的数据集根目录（默认 ./datasets）",
+    )
+    parser.add_argument(
         "--cefa-root",
         type=str,
         default="./datasets/CASIA_CeFA",
@@ -467,7 +479,27 @@ def main() -> None:
         ),
     }
 
-    if args.mode == "val":
+    if args.unified_protocol:
+        if args.mode == "final-test":
+            print(
+                "\n" + "!" * 76 + "\n"
+                "WARNING: RUNNING STAGE-A FINAL HELD-OUT TEST (4 ATTACK CATEGORIES)\n"
+                "Do NOT use these numbers for hyperparameter tuning or checkpoint selection.\n"
+                + "!" * 76
+            )
+        uni_samples = load_cefa_protocol(
+            root_dir=args.datasets_root,
+            protocol_file=args.unified_protocol,
+            cefa_label_mode="repo",
+        )
+        title = (
+            "Stage-A Unified Val (4 Attack Categories)"
+            if args.mode == "val"
+            else "STAGE-A FINAL HELD-OUT TEST (4 Attack Categories)"
+        )
+        key = "stage_a_val" if args.mode == "val" else "stage_a_final_test"
+        report[key] = _evaluate_suite(title, uni_samples, args)
+    elif args.mode == "val":
         if not args.skip_cefa_val:
             cefa_root = Path(args.cefa_root)
             if args.cefa_val_protocols:

@@ -83,6 +83,8 @@ def infer_attack_type(
         return "real"
     if explicit_type:
         low = explicit_type.strip().lower()
+        if low in SURF_ATTACK_DESC:
+            return low
         for cat in ATTACK_CATEGORIES:
             if cat in low:
                 return cat
@@ -786,8 +788,13 @@ def _prepare_sample_tensors(
     label: int,
     atk_type: str,
     mask_size: int,
+    compute_ft: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    ft_target = generate_ir_ft(aug_img, fourier_size=(mask_size, mask_size))
+    ft_target = (
+        generate_ir_ft(aug_img, fourier_size=(mask_size, mask_size))
+        if compute_ft
+        else np.zeros((mask_size, mask_size), dtype=np.float32)
+    )
     ir_norm = (aug_img.astype(np.float32) / 255.0 - 0.5) / 0.5
     return (
         torch.from_numpy(ir_norm).unsqueeze(0),
@@ -811,6 +818,7 @@ class CASIACeFAIRDataset(Dataset):
         seed: int = 42,
         augmentor: Optional[IRSpoofAugmentor] = None,
         reader: Callable[[str], np.ndarray] = read_ir_grayscale,
+        compute_ft: bool = True,
     ) -> None:
         self.samples = list(samples)
         self.input_size = input_size
@@ -819,6 +827,7 @@ class CASIACeFAIRDataset(Dataset):
         self.stress_eval = stress_eval
         self.seed = seed
         self.reader = reader
+        self.compute_ft = compute_ft
         self.augmentor = augmentor or IRSpoofAugmentor(
             input_size=input_size, mask_size=mask_size
         )
@@ -868,7 +877,12 @@ class CASIACeFAIRDataset(Dataset):
             seed=sample_seed,
         )
         return _prepare_sample_tensors(
-            aug_img, pix_mask, label, atk_type, self.mask_size
+            aug_img,
+            pix_mask,
+            label,
+            atk_type,
+            self.mask_size,
+            compute_ft=self.compute_ft,
         )
 
 

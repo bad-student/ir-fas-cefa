@@ -388,6 +388,7 @@ class IRMiniFASNetCDC(nn.Module):
         cdc_theta: float = 0.7,
         width_mult: float = 1.0,
         include_aux_heads: bool = True,
+        include_ft_head: bool = True,
         pix_fusion_alpha: float = 0.0,
     ) -> None:
         super().__init__()
@@ -400,6 +401,7 @@ class IRMiniFASNetCDC(nn.Module):
         self.embedding_size = embedding_size
         self.cdc_theta = cdc_theta
         self.include_aux_heads = include_aux_heads
+        self.include_ft_head = include_ft_head
         self.pix_fusion_alpha = float(pix_fusion_alpha)
 
         if width_mult != 1.0:
@@ -528,8 +530,10 @@ class IRMiniFASNetCDC(nn.Module):
 
         stage2_channels = cfg[37]
         if include_aux_heads:
-            self.ft_generator: Optional[FTGenerator] = FTGenerator(
-                in_channels=stage2_channels, out_channels=1
+            self.ft_generator: Optional[FTGenerator] = (
+                FTGenerator(in_channels=stage2_channels, out_channels=1)
+                if include_ft_head
+                else None
             )
             self.pix_head: Optional[PixBiSHead] = PixBiSHead(
                 in_channels=stage2_channels
@@ -561,7 +565,9 @@ class IRMiniFASNetCDC(nn.Module):
 
     def forward(
         self, x: torch.Tensor, return_aux: bool = False
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    ) -> Union[
+        torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
         x = self.conv1(x)
         x = self.conv2_dw(x)
         x = self.conv_23(x)
@@ -582,11 +588,16 @@ class IRMiniFASNetCDC(nn.Module):
         if (
             self.include_aux_heads
             and (self.training or return_aux)
-            and self.ft_generator is not None
-            and self.pix_head is not None
+            and (self.ft_generator is not None or self.pix_head is not None)
         ):
-            ft_pred = self.ft_generator(feat_stage2)
-            pix_logits = self.pix_head(feat_stage2)
+            ft_pred = (
+                self.ft_generator(feat_stage2)
+                if self.ft_generator is not None
+                else None
+            )
+            pix_logits = (
+                self.pix_head(feat_stage2) if self.pix_head is not None else None
+            )
             return cls_logits, ft_pred, pix_logits
 
         if self.pix_fusion_alpha > 0.0 and self.pix_head is not None:
@@ -664,6 +675,7 @@ def build_ir_minifas_cdc(
     cdc_theta: float = 0.7,
     width_mult: float = 1.0,
     include_aux_heads: bool = True,
+    include_ft_head: bool = True,
     pix_fusion_alpha: float = 0.0,
 ) -> IRMiniFASNetCDC:
     """Factory function for IR-MiniFASNet-CDC."""
@@ -677,6 +689,7 @@ def build_ir_minifas_cdc(
         cdc_theta=cdc_theta,
         width_mult=width_mult,
         include_aux_heads=include_aux_heads,
+        include_ft_head=include_ft_head,
         pix_fusion_alpha=pix_fusion_alpha,
     )
 

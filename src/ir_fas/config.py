@@ -25,14 +25,14 @@ class IRFASConfig:
     dropout: float = 0.75
 
     # Cloud GPU Training settings
-    epochs: int = 50
+    epochs: int = 20
     warmup_epochs: int = 3
     batch_size: int = 256
     lr: float = 1e-3
     weight_decay: float = 5e-4
     lambda_cls: float = 1.0
     lambda_pix: float = 0.5
-    lambda_ft: float = 0.3
+    lambda_ft: float = 0.0
     focal_gamma: float = 0.0
     label_smoothing: float = 0.05
 

@@ -748,6 +748,34 @@ class TestIRFASProject(unittest.TestCase):
             res = predictor.predict(np.random.randint(0, 255, (160, 160), dtype=np.uint8))
             self.assertIn(res["status"], ("real", "spoof"))
 
+    def test_disable_ft_head_and_skip_fft_computation(self):
+        model = build_ir_minifas_cdc(
+            input_size=128, include_aux_heads=True, include_ft_head=False
+        )
+        self.assertIsNone(model.ft_generator)
+        self.assertIsNotNone(model.pix_head)
+        model.train()
+        x = torch.randn(4, 1, 128, 128)
+        cls_logits, ft_pred, pix_logits = model(x, return_aux=True)
+        self.assertEqual(cls_logits.shape, (4, 2))
+        self.assertIsNone(ft_pred)
+        self.assertEqual(pix_logits.shape, (4, 1, 16, 16))
+
+        criterion = IRMultiTaskLoss(lambda_ft=0.0)
+        labels = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+        pix_mask = torch.randint(0, 2, (4, 1, 16, 16)).float()
+        loss, stats = criterion(
+            cls_logits=cls_logits,
+            labels=labels,
+            ft_pred=ft_pred,
+            ft_target=None,
+            pix_logits=pix_logits,
+            pix_mask=pix_mask,
+        )
+        loss.backward()
+        self.assertEqual(stats["loss_ft"], 0.0)
+        self.assertTrue(np.isfinite(stats["loss_total"]))
+
 
 if __name__ == "__main__":
     unittest.main()
