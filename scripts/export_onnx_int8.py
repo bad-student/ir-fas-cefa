@@ -34,12 +34,18 @@ def load_trained_model(
     input_size: int = 128,
     width_mult: float = 1.0,
     cdc_theta: float = 0.7,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> Tuple[IRMiniFASNetCDC, int, Dict[str, object]]:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config", ckpt.get("args", {}))
     input_size = int(cfg.get("input_size", input_size))
     width_mult = float(cfg.get("width_mult", width_mult))
     cdc_theta = float(cfg.get("cdc_theta", cdc_theta))
+    eff_alpha = (
+        float(pix_fusion_alpha)
+        if pix_fusion_alpha is not None
+        else float(cfg.get("pix_fusion_alpha", 0.0))
+    )
 
     model = build_ir_minifas_cdc(
         input_size=input_size,
@@ -49,6 +55,7 @@ def load_trained_model(
         cdc_theta=cdc_theta,
         width_mult=width_mult,
         include_aux_heads=True,
+        pix_fusion_alpha=eff_alpha,
     )
     state_dict = ckpt.get("model_state_dict", ckpt)
     cleaned = {
@@ -73,15 +80,20 @@ def verify_reparameterization_equivalence(
     deploy_model: IRMiniFASNetCDC,
     input_size: int,
     temperature: float = 1.0,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> float:
-    """Verify Rep-CDC (and optional temperature) algebraic folding matches eval() logits."""
+    """Verify Rep-CDC (and optional temperature / PixBiS fusion) folding matches eval() logits."""
     train_model.eval()
     deploy_model.eval()
+    prev_alpha = train_model.pix_fusion_alpha
+    if pix_fusion_alpha is not None:
+        train_model.pix_fusion_alpha = float(pix_fusion_alpha)
     channels = int(getattr(deploy_model, "num_channels", 1))
     x = torch.randn(4, channels, input_size, input_size)
     with torch.no_grad():
         y_train = train_model(x) / float(temperature)
         y_deploy = deploy_model(x)
+    train_model.pix_fusion_alpha = prev_alpha
     max_diff = float((y_train - y_deploy).abs().max().item())
     assert max_diff < 1e-4, f"Rep-CDC folding mismatch too large: {max_diff}"
     return max_diff
@@ -93,6 +105,7 @@ def export_deploy_onnx(
     input_size: int = 128,
     decision_threshold: Optional[float] = None,
     temperature: Optional[float] = None,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> str:
     import onnx
 
@@ -126,7 +139,12 @@ def export_deploy_onnx(
             print(f"[Warning] onnxsim simplification skipped: {exc}")
 
     onnx.checker.check_model(model_onnx)
-    _write_onnx_metadata(output_path, decision_threshold, temperature=temperature)
+    _write_onnx_metadata(
+        output_path,
+        decision_threshold,
+        temperature=temperature,
+        pix_fusion_alpha=pix_fusion_alpha,
+    )
     return output_path
 
 
@@ -134,13 +152,16 @@ def _write_onnx_metadata(
     onnx_path: str,
     decision_threshold: Optional[float],
     temperature: Optional[float] = None,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> None:
-    """把判决阈值与校准温度写入 ONNX 元数据，供端侧推理与评测读取。"""
+    """把判决阈值、校准温度与 PixBiS 融合权重写入 ONNX 元数据，供端侧推理与评测读取。"""
     props: Dict[str, str] = {}
     if decision_threshold is not None:
         props["decision_threshold"] = f"{float(decision_threshold):.6f}"
     if temperature is not None:
         props["temperature"] = f"{float(temperature):.6f}"
+    if pix_fusion_alpha is not None:
+        props["pix_fusion_alpha"] = f"{float(pix_fusion_alpha):.6f}"
     if not props:
         return
     import onnx
@@ -188,6 +209,7 @@ def quantize_onnx_int8(
     calib_dir: Optional[str] = None,
     decision_threshold: Optional[float] = None,
     temperature: Optional[float] = None,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> str:
     from onnxruntime.quantization import (
         CalibrationDataReader,
@@ -235,7 +257,12 @@ def quantize_onnx_int8(
                 model_output=int8_onnx_path,
                 weight_type=QuantType.QUInt8,
             )
-    _write_onnx_metadata(int8_onnx_path, decision_threshold, temperature=temperature)
+    _write_onnx_metadata(
+        int8_onnx_path,
+        decision_threshold,
+        temperature=temperature,
+        pix_fusion_alpha=pix_fusion_alpha,
+    )
     return int8_onnx_path
 
 
@@ -278,25 +305,44 @@ def main() -> None:
         default=None,
         help="温度缩放系数 T（缺省读取 checkpoint config['temperature']，默认 1.0）；折叠进 logits 权重零额外开销",
     )
+    parser.add_argument(
+        "--pix-fusion-alpha",
+        type=float,
+        default=None,
+        help="部署期 PixBiS 融合权重 [0, 1]（缺省读取 checkpoint 配置，默认 0.0=剪除 PixBiS）",
+    )
     args = parser.parse_args()
 
     train_model, input_size, ckpt_cfg = load_trained_model(
-        args.checkpoint, input_size=args.input_size
+        args.checkpoint,
+        input_size=args.input_size,
+        pix_fusion_alpha=args.pix_fusion_alpha,
     )
     temperature = (
         float(args.temperature)
         if args.temperature is not None
         else float(ckpt_cfg.get("temperature", 1.0))
     )
-    deploy_model = train_model.get_deploy_model(temperature=temperature)
+    pix_alpha = (
+        float(args.pix_fusion_alpha)
+        if args.pix_fusion_alpha is not None
+        else float(ckpt_cfg.get("pix_fusion_alpha", 0.0))
+    )
+    deploy_model = train_model.get_deploy_model(
+        temperature=temperature, pix_fusion_alpha=pix_alpha
+    )
     decision_threshold = float(ckpt_cfg.get("decision_threshold", 0.5))
 
     max_diff = verify_reparameterization_equivalence(
-        train_model, deploy_model, input_size, temperature=temperature
+        train_model,
+        deploy_model,
+        input_size,
+        temperature=temperature,
+        pix_fusion_alpha=pix_alpha,
     )
     budget = summarize_edge_budget(deploy_model, input_size)
     print(
-        f"[OK] Rep-CDC & Temperature (T={temperature:.4f}) folded cleanly "
+        f"[OK] Rep-CDC & Temperature (T={temperature:.4f}, pix_alpha={pix_alpha:.2f}) folded cleanly "
         f"(max logit diff={max_diff:.2e})"
     )
     print(
@@ -310,6 +356,7 @@ def main() -> None:
         input_size,
         decision_threshold=decision_threshold,
         temperature=temperature,
+        pix_fusion_alpha=pix_alpha,
     )
     fp32_kb = os.path.getsize(args.output_onnx) / 1024.0
     print(f"[OK] FP32 ONNX exported: {args.output_onnx} ({fp32_kb:.1f} KB)")
@@ -322,6 +369,7 @@ def main() -> None:
         calib_dir=args.calib_dir,
         decision_threshold=decision_threshold,
         temperature=temperature,
+        pix_fusion_alpha=pix_alpha,
     )
     int8_kb = os.path.getsize(args.output_int8) / 1024.0
     print(

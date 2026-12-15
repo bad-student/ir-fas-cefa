@@ -239,7 +239,10 @@ def main() -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         model, _, ckpt_cfg = load_trained_model(args.checkpoint, input_size=args.input_size)
         temp = float(ckpt_cfg.get("temperature", 1.0))
-        deploy_model = model.get_deploy_model(temperature=temp).to(device)
+        pix_alpha = float(ckpt_cfg.get("pix_fusion_alpha", 0.0))
+        deploy_model = model.get_deploy_model(
+            temperature=temp, pix_fusion_alpha=pix_alpha
+        ).to(device)
         ys, scores, atks = infer_pytorch(deploy_model, loader, device)
         score_cache["pytorch_fp32"] = scores
         m = compute_iso_metrics(

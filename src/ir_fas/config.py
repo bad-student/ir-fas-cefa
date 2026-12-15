@@ -39,6 +39,8 @@ class IRFASConfig:
     # 温度缩放校准与固定判决阈值：应在独立开发集上拟合，导出时折叠进 logits 权重
     temperature: float = 1.0
     decision_threshold: float = 0.5
+    # 部署期 PixBiS 空间分支融合权重（0.0=仅主分类头并剪除 PixBiS；>0 保留 PixBiS 做融合）
+    pix_fusion_alpha: float = 0.0
 
     # Physics-inspired IR augmentation probabilities
     p_occlusion: float = 0.15

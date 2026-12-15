@@ -174,6 +174,7 @@ def train(args: argparse.Namespace) -> None:
         "focal_gamma",
         "label_smoothing",
         "decision_threshold",
+        "pix_fusion_alpha",
         "p_occlusion",
         "p_replay_glare",
         "p_curved_shade",
@@ -343,9 +344,13 @@ def train(args: argparse.Namespace) -> None:
         cdc_theta=cfg.cdc_theta,
         width_mult=cfg.width_mult,
         include_aux_heads=True,
+        pix_fusion_alpha=cfg.pix_fusion_alpha,
     ).to(device)
 
-    budget = summarize_edge_budget(model.get_deploy_model(), input_size=cfg.input_size)
+    budget = summarize_edge_budget(
+        model.get_deploy_model(pix_fusion_alpha=cfg.pix_fusion_alpha),
+        input_size=cfg.input_size,
+    )
     print(
         f"[Edge Budget] Deploy Params: {budget['params_M']:.2f}M | "
         f"MACs: {budget['macs_M']:.2f}M (after Rep-CDC fold & aux pruning)"
@@ -652,6 +657,12 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="固定判决阈值，应在独立开发集上校准",
+    )
+    parser.add_argument(
+        "--pix-fusion-alpha",
+        type=float,
+        default=None,
+        help="部署期 PixBiS 空间融合权重 [0, 1]（0.0=仅主分类头；0.5=主分类与16x16网格各占50%%）",
     )
     parser.add_argument("--p-occlusion", type=float, default=None)
     parser.add_argument("--p-replay-glare", type=float, default=None)

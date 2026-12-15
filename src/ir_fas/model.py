@@ -388,13 +388,19 @@ class IRMiniFASNetCDC(nn.Module):
         cdc_theta: float = 0.7,
         width_mult: float = 1.0,
         include_aux_heads: bool = True,
+        pix_fusion_alpha: float = 0.0,
     ) -> None:
         super().__init__()
+        if not (0.0 <= pix_fusion_alpha <= 1.0):
+            raise ValueError(
+                f"pix_fusion_alpha must be in [0.0, 1.0], got {pix_fusion_alpha}"
+            )
         self.num_channels = num_channels
         self.num_classes = num_classes
         self.embedding_size = embedding_size
         self.cdc_theta = cdc_theta
         self.include_aux_heads = include_aux_heads
+        self.pix_fusion_alpha = float(pix_fusion_alpha)
 
         if width_mult != 1.0:
             cfg = [max(8, int(round(c * width_mult))) for c in CHANNEL_CONFIG_1_8M]
@@ -573,40 +579,79 @@ class IRMiniFASNetCDC(nn.Module):
         out = self.dropout(out)
         cls_logits = self.logits(out)
 
-        if not self.include_aux_heads:
-            return cls_logits
-
-        if (self.training or return_aux) and (
-            self.ft_generator is not None and self.pix_head is not None
+        if (
+            self.include_aux_heads
+            and (self.training or return_aux)
+            and self.ft_generator is not None
+            and self.pix_head is not None
         ):
             ft_pred = self.ft_generator(feat_stage2)
             pix_logits = self.pix_head(feat_stage2)
             return cls_logits, ft_pred, pix_logits
 
+        if self.pix_fusion_alpha > 0.0 and self.pix_head is not None:
+            pix_map = self.pix_head(feat_stage2)
+            pix_mean = pix_map.mean(dim=(2, 3))
+            pix_2cls = torch.cat([0.5 * pix_mean, -0.5 * pix_mean], dim=1)
+            return (1.0 - self.pix_fusion_alpha) * cls_logits + (
+                self.pix_fusion_alpha * pix_2cls
+            )
+
         return cls_logits
 
-    def reparameterize_for_deploy(self, temperature: float = 1.0) -> "IRMiniFASNetCDC":
-        """Fold RepCDC2d layers into Conv2d, fold optional temperature into logits, and prune aux heads."""
+    def reparameterize_for_deploy(
+        self,
+        temperature: float = 1.0,
+        pix_fusion_alpha: Optional[float] = None,
+    ) -> "IRMiniFASNetCDC":
+        """Fold RepCDC2d layers into Conv2d, fold optional temperature, and prune unused aux heads.
+
+        When `pix_fusion_alpha > 0`, keeps `pix_head` for 16x16 spatial fusion at inference
+        (only ~8k params / ~2M MACs) while pruning `ft_generator`.
+        """
         if temperature <= 0.0:
             raise ValueError(f"temperature must be > 0, got {temperature}")
+        if pix_fusion_alpha is not None:
+            if not (0.0 <= pix_fusion_alpha <= 1.0):
+                raise ValueError(
+                    f"pix_fusion_alpha must be in [0.0, 1.0], got {pix_fusion_alpha}"
+                )
+            self.pix_fusion_alpha = float(pix_fusion_alpha)
         self.eval()
         for module in self.modules():
             if isinstance(module, RepCDC2d):
                 module.reparameterize()
+
+        keep_pix = self.pix_fusion_alpha > 0.0 and self.pix_head is not None
         if temperature != 1.0:
             with torch.no_grad():
                 self.logits.weight.div_(float(temperature))
                 if self.logits.bias is not None:
                     self.logits.bias.div_(float(temperature))
+                if keep_pix and self.pix_head is not None:
+                    # Fold temperature into the final 1x1 conv of PixBiSHead so fused logits scale identically.
+                    last_conv = self.pix_head.net[-1]
+                    if isinstance(last_conv, nn.Conv2d):
+                        last_conv.weight.div_(float(temperature))
+                        if last_conv.bias is not None:
+                            last_conv.bias.div_(float(temperature))
+
         self.ft_generator = None
-        self.pix_head = None
+        if not keep_pix:
+            self.pix_head = None
         self.include_aux_heads = False
         return self
 
-    def get_deploy_model(self, temperature: float = 1.0) -> "IRMiniFASNetCDC":
-        """Return a deep-copied, reparameterized, aux-pruned model for edge ONNX export."""
+    def get_deploy_model(
+        self,
+        temperature: float = 1.0,
+        pix_fusion_alpha: Optional[float] = None,
+    ) -> "IRMiniFASNetCDC":
+        """Return a deep-copied, reparameterized model for edge ONNX export."""
         deploy_model = copy.deepcopy(self).cpu()
-        deploy_model.reparameterize_for_deploy(temperature=temperature)
+        deploy_model.reparameterize_for_deploy(
+            temperature=temperature, pix_fusion_alpha=pix_fusion_alpha
+        )
         return deploy_model
 
 
@@ -619,6 +664,7 @@ def build_ir_minifas_cdc(
     cdc_theta: float = 0.7,
     width_mult: float = 1.0,
     include_aux_heads: bool = True,
+    pix_fusion_alpha: float = 0.0,
 ) -> IRMiniFASNetCDC:
     """Factory function for IR-MiniFASNet-CDC."""
     conv6_kernel = get_kernel_size(input_size, input_size)
@@ -631,6 +677,7 @@ def build_ir_minifas_cdc(
         cdc_theta=cdc_theta,
         width_mult=width_mult,
         include_aux_heads=include_aux_heads,
+        pix_fusion_alpha=pix_fusion_alpha,
     )
 
 

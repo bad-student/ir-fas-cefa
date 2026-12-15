@@ -136,6 +136,7 @@ def _infer_pytorch_scores(
     images: Sequence[np.ndarray],
     input_size: int = 128,
     batch_size: int = 128,
+    pix_fusion_alpha: Optional[float] = None,
 ) -> Tuple[np.ndarray, float, float]:
     import cv2
     import torch
@@ -143,9 +144,18 @@ def _infer_pytorch_scores(
     from export_onnx_int8 import load_trained_model
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model, loaded_size, cfg = load_trained_model(checkpoint_path, input_size=input_size)
+    model, loaded_size, cfg = load_trained_model(
+        checkpoint_path, input_size=input_size, pix_fusion_alpha=pix_fusion_alpha
+    )
     temp = float(cfg.get("temperature", 1.0))
-    deploy_model = model.get_deploy_model(temperature=temp).to(device)
+    eff_alpha = (
+        float(pix_fusion_alpha)
+        if pix_fusion_alpha is not None
+        else float(cfg.get("pix_fusion_alpha", 0.0))
+    )
+    deploy_model = model.get_deploy_model(
+        temperature=temp, pix_fusion_alpha=eff_alpha
+    ).to(device)
     deploy_model.eval()
     thr = float(cfg.get("decision_threshold", 0.5))
 
@@ -259,14 +269,59 @@ def _evaluate_suite(
     score_cache: Dict[str, np.ndarray] = {}
 
     if args.checkpoint:
-        scores, ckpt_thr, lat = _infer_pytorch_scores(
-            args.checkpoint, images, input_size=args.input_size, batch_size=args.batch_size
-        )
-        thr = args.threshold if args.threshold is not None else ckpt_thr
-        suite_report["pytorch_fp32"] = _build_split_report(
-            split_title, "PyTorch Deploy (FP32)", valid, scores, thr, lat
-        )
-        score_cache["pytorch_fp32"] = scores
+        if args.sweep_pix_alpha:
+            alphas = [0.0, 0.3, 0.5, 0.7, 1.0]
+            sweep_results: Dict[str, Dict[str, float]] = {}
+            print(f"\n[{split_title}] PixBiS Fusion Alpha Sweep:")
+            print(
+                f"  {'alpha':>6s} | {'ROC-AUC':>8s} | {'EER':>7s} | {'APCER@BP1%':>10s} | {'APCER@BP5%':>10s} | {'SelectScore':>11s}"
+            )
+            for a in alphas:
+                scores, ckpt_thr, _ = _infer_pytorch_scores(
+                    args.checkpoint,
+                    images,
+                    input_size=args.input_size,
+                    batch_size=args.batch_size,
+                    pix_fusion_alpha=a,
+                )
+                labels = np.asarray([s.label for s in valid], dtype=np.int32)
+                atks = [s.attack_type for s in valid]
+                m = compute_iso_metrics(
+                    labels, scores, threshold=args.threshold or ckpt_thr, attack_types=atks
+                )
+                bp1 = float(m["apcer_at_bpcer"]["bpcer=0.01"]["apcer_overall"])
+                bp5 = float(m["apcer_at_bpcer"]["bpcer=0.05"]["apcer_overall"])
+                sel = 0.5 * float(m["roc_auc"]) + 0.5 * (1.0 - bp5)
+                print(
+                    f"  {a:6.2f} | {m['roc_auc']:8.4f} | {m['eer']*100:6.2f}% | "
+                    f"{bp1*100:9.2f}% | {bp5*100:9.2f}% | {sel:11.4f}"
+                )
+                sweep_results[f"alpha={a:.2f}"] = {
+                    "roc_auc": float(m["roc_auc"]),
+                    "eer": float(m["eer"]),
+                    "apcer_at_bpcer1": bp1,
+                    "apcer_at_bpcer5": bp5,
+                    "selection_score": sel,
+                }
+            suite_report["pix_alpha_sweep"] = sweep_results
+        else:
+            scores, ckpt_thr, lat = _infer_pytorch_scores(
+                args.checkpoint,
+                images,
+                input_size=args.input_size,
+                batch_size=args.batch_size,
+                pix_fusion_alpha=args.pix_fusion_alpha,
+            )
+            thr = args.threshold if args.threshold is not None else ckpt_thr
+            tag = (
+                f"PyTorch Deploy (FP32, pix_alpha={args.pix_fusion_alpha:.2f})"
+                if args.pix_fusion_alpha is not None
+                else "PyTorch Deploy (FP32)"
+            )
+            suite_report["pytorch_fp32"] = _build_split_report(
+                split_title, tag, valid, scores, thr, lat
+            )
+            score_cache["pytorch_fp32"] = scores
 
     if args.onnx_fp32:
         scores, onnx_thr, lat = _infer_onnx_scores(
@@ -366,6 +421,17 @@ def parse_args() -> argparse.Namespace:
         help="CASIA-SURF 每段视频均匀抽帧数（默认 1 帧）",
     )
     parser.add_argument("--checkpoint", type=str, default=None)
+    parser.add_argument(
+        "--pix-fusion-alpha",
+        type=float,
+        default=None,
+        help="覆盖 checkpoint 的 PixBiS 融合权重 [0, 1]（仅对 --checkpoint 生效）",
+    )
+    parser.add_argument(
+        "--sweep-pix-alpha",
+        action="store_true",
+        help="直接扫描 pix_fusion_alpha ∈ {0.0, 0.3, 0.5, 0.7, 1.0} 对比融合收益（仅对 --checkpoint 生效）",
+    )
     parser.add_argument("--onnx-fp32", type=str, default=None)
     parser.add_argument("--onnx-int8", type=str, default=None)
     parser.add_argument("--input-size", type=int, default=128)

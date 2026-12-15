@@ -693,6 +693,61 @@ class TestIRFASProject(unittest.TestCase):
             y_deploy = deploy_model(x)
         self.assertTrue(torch.allclose(y_train_scaled, y_deploy, atol=1e-5, rtol=1e-5))
 
+    def test_pixbis_deploy_fusion_and_onnx_export(self):
+        from export_onnx_int8 import (
+            export_deploy_onnx,
+            quantize_onnx_int8,
+            verify_reparameterization_equivalence,
+        )
+        from ir_fas.inference import IRLivenessONNXPredictor
+
+        model = build_ir_minifas_cdc(
+            input_size=128, include_aux_heads=True, pix_fusion_alpha=0.5
+        )
+        model.eval()
+
+        # Deploy with alpha=0.5 & T=2.5 must keep pix_head, prune ft_generator, and match eval/T
+        deploy_fused = model.get_deploy_model(temperature=2.5, pix_fusion_alpha=0.5)
+        self.assertIsNone(deploy_fused.ft_generator)
+        self.assertIsNotNone(deploy_fused.pix_head)
+        diff = verify_reparameterization_equivalence(
+            model, deploy_fused, 128, temperature=2.5, pix_fusion_alpha=0.5
+        )
+        self.assertLess(diff, 1e-4)
+
+        # Verify parameter overhead is tiny (< 10k params over base)
+        base_deploy = model.get_deploy_model(pix_fusion_alpha=0.0)
+        self.assertIsNone(base_deploy.pix_head)
+        base_budget = summarize_edge_budget(base_deploy, input_size=128)
+        fused_budget = summarize_edge_budget(deploy_fused, input_size=128)
+        self.assertLess(fused_budget["params"] - base_budget["params"], 10000)
+
+        # Verify ONNX export + dynamic INT8 + inference works seamlessly with unchanged API
+        with tempfile.TemporaryDirectory() as tmp:
+            fp32_path = os.path.join(tmp, "fused_fp32.onnx")
+            int8_path = os.path.join(tmp, "fused_int8.onnx")
+            export_deploy_onnx(
+                deploy_fused,
+                fp32_path,
+                input_size=128,
+                decision_threshold=0.47,
+                temperature=2.5,
+                pix_fusion_alpha=0.5,
+            )
+            quantize_onnx_int8(
+                fp32_path,
+                int8_path,
+                input_size=128,
+                quant_mode="dynamic",
+                decision_threshold=0.47,
+                temperature=2.5,
+                pix_fusion_alpha=0.5,
+            )
+            predictor = IRLivenessONNXPredictor(int8_path, input_size=128)
+            self.assertAlmostEqual(predictor.threshold, 0.47, places=4)
+            res = predictor.predict(np.random.randint(0, 255, (160, 160), dtype=np.uint8))
+            self.assertIn(res["status"], ("real", "spoof"))
+
 
 if __name__ == "__main__":
     unittest.main()
