@@ -25,7 +25,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ir_fas.dataset import is_ir_modality_path, read_ir_grayscale
+from ir_fas.dataset import (
+    is_ir_modality_path,
+    load_cefa_protocol,
+    read_ir_grayscale,
+)
 from ir_fas.model import IRMiniFASNetCDC, build_ir_minifas_cdc, summarize_edge_budget
 from ir_fas.preprocess import apply_foreground_clahe
 
@@ -177,16 +181,107 @@ def _write_onnx_metadata(
     onnx.save(model, onnx_path)
 
 
+def _preprocess_calib_image(
+    img_path: str, input_size: int, use_clahe: bool = False
+) -> np.ndarray:
+    import cv2
+
+    img = read_ir_grayscale(img_path)
+    img = cv2.resize(img, (input_size, input_size), interpolation=cv2.INTER_AREA)
+    if use_clahe:
+        img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
+    return ((img.astype(np.float32) / 255.0 - 0.5) / 0.5)[None, None, :, :]
+
+
+def _collect_stratified_protocol_arrays(
+    calib_protocol: str,
+    datasets_root: str,
+    input_size: int,
+    max_samples: int = 400,
+    use_clahe: bool = False,
+    seed: int = 42,
+) -> List[np.ndarray]:
+    """Stratified calibration sampling across domains (CeFA/SURF) and attack types.
+
+    Prioritizes distinct videos so calibration activations cover all cameras & attack styles
+    rather than collapsing onto a handful of consecutive frames.
+    """
+    import random
+    from collections import defaultdict
+
+    samples = load_cefa_protocol(
+        root_dir=datasets_root,
+        protocol_file=calib_protocol,
+        cefa_label_mode="repo",
+    )
+    if not samples:
+        raise ValueError(f"校准协议未加载到有效 IR 样本: {calib_protocol}")
+
+    rng = random.Random(seed)
+    buckets: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+    seen_vid: Dict[Tuple[str, str], Dict[str, List[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for s in samples:
+        dom = "surf" if "CASIA_SURF" in s.ir_path.replace("\\", "/") else "cefa"
+        key = (dom, s.attack_type)
+        vid = str(Path(s.ir_path).parent)
+        seen_vid[key][vid].append(s.ir_path)
+
+    for key, vid_map in seen_vid.items():
+        vids = sorted(vid_map.keys())
+        rng.shuffle(vids)
+        # Round-robin across videos so each video contributes 1 frame before any repeats
+        max_len = max(len(v) for v in vid_map.values())
+        for round_i in range(max_len):
+            for v in vids:
+                frames = vid_map[v]
+                if round_i < len(frames):
+                    buckets[key].append(frames[round_i])
+
+    keys = sorted(buckets.keys())
+    per_bucket = max(1, max_samples // max(1, len(keys)))
+    selected: List[str] = []
+    leftovers: List[str] = []
+    for k in keys:
+        paths = buckets[k]
+        selected.extend(paths[:per_bucket])
+        leftovers.extend(paths[per_bucket:])
+
+    if len(selected) < max_samples and leftovers:
+        rng.shuffle(leftovers)
+        selected.extend(leftovers[: max_samples - len(selected)])
+    selected = selected[:max_samples]
+
+    print(
+        f"[Calibration] Stratified {len(selected)} IR images across {len(keys)} "
+        f"(domain, attack) buckets: {[f'{d}:{a}' for d, a in keys]}"
+    )
+    return [
+        _preprocess_calib_image(p, input_size=input_size, use_clahe=use_clahe)
+        for p in selected
+    ]
+
+
 def _collect_calibration_arrays(
     calib_dir: Optional[str],
     input_size: int,
     max_samples: int = 200,
     use_clahe: bool = False,
+    calib_protocol: Optional[str] = None,
+    calib_datasets_root: str = "./datasets",
 ) -> List[np.ndarray]:
+    if calib_protocol:
+        return _collect_stratified_protocol_arrays(
+            calib_protocol=calib_protocol,
+            datasets_root=calib_datasets_root,
+            input_size=input_size,
+            max_samples=max_samples,
+            use_clahe=use_clahe,
+        )
+
     arrays: List[np.ndarray] = []
     if calib_dir and os.path.isdir(calib_dir):
-        import cv2
-
         exts = {".jpg", ".jpeg", ".png", ".bmp"}
         # 只收 IR 模态图片：跳过隐藏文件（如 macOS ._ 副本）并排除 profile/rgb/depth
         paths = [
@@ -197,17 +292,20 @@ def _collect_calibration_arrays(
             and p.suffix.lower() in exts
             and is_ir_modality_path(str(p))
         ]
-        for p in paths[:max_samples]:
-            img = read_ir_grayscale(str(p))
-            img = cv2.resize(img, (input_size, input_size), interpolation=cv2.INTER_AREA)
-            if use_clahe:
-                img = apply_foreground_clahe(img, clip_limit=2.0, tile_grid_size=(8, 8))
-            arr = ((img.astype(np.float32) / 255.0 - 0.5) / 0.5)[None, None, :, :]
-            arrays.append(arr)
+        # 均匀跨目录步进采样，避免 sorted()[:max_samples] 全部落入前 1~2 个视频
+        if len(paths) > max_samples:
+            indices = np.linspace(0, len(paths) - 1, num=max_samples, dtype=int)
+            paths = [paths[i] for i in indices]
+        for p in paths:
+            arrays.append(
+                _preprocess_calib_image(
+                    str(p), input_size=input_size, use_clahe=use_clahe
+                )
+            )
     if not arrays:
         raise ValueError(
-            "静态量化需要真实 IR 校准图片：--calib-dir 不存在，或目录内没有 "
-            "IR 模态的 jpg/png/bmp（profile/rgb/depth 会被排除）"
+            "静态量化需要真实 IR 校准图片：请提供 --calib-protocol 或有效的 --calib-dir"
+            "（目录内需含 IR 模态的 jpg/png/bmp，profile/rgb/depth 会被排除）"
         )
     return arrays
 
@@ -222,14 +320,30 @@ def quantize_onnx_int8(
     temperature: Optional[float] = None,
     pix_fusion_alpha: Optional[float] = None,
     use_clahe: Optional[bool] = None,
+    calib_protocol: Optional[str] = None,
+    calib_datasets_root: str = "./datasets",
+    calib_samples: int = 400,
+    calib_method: str = "entropy",
 ) -> str:
     from onnxruntime.quantization import (
         CalibrationDataReader,
+        CalibrationMethod,
         QuantFormat,
         QuantType,
         quantize_dynamic,
         quantize_static,
     )
+
+    method_map = {
+        "minmax": CalibrationMethod.MinMax,
+        "entropy": CalibrationMethod.Entropy,
+        "percentile": CalibrationMethod.Percentile,
+        "distribution": CalibrationMethod.Distribution,
+    }
+    if calib_method not in method_map:
+        raise ValueError(
+            f"Unsupported calib_method={calib_method!r}, expected one of {list(method_map)}"
+        )
 
     os.makedirs(os.path.dirname(os.path.abspath(int8_onnx_path)), exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -246,7 +360,12 @@ def quantize_onnx_int8(
 
         if quant_mode == "static":
             calib_arrays = _collect_calibration_arrays(
-                calib_dir, input_size, use_clahe=bool(use_clahe)
+                calib_dir,
+                input_size,
+                max_samples=calib_samples,
+                use_clahe=bool(use_clahe),
+                calib_protocol=calib_protocol,
+                calib_datasets_root=calib_datasets_root,
             )
 
             class IRCalibReader(CalibrationDataReader):
@@ -256,6 +375,10 @@ def quantize_onnx_int8(
                 def get_next(self):
                     return next(self._iter, None)
 
+            extra_opts = {}
+            if calib_method == "percentile":
+                extra_opts["CalibPercentile"] = 99.95
+
             quantize_static(
                 model_input=source_onnx,
                 model_output=int8_onnx_path,
@@ -264,6 +387,8 @@ def quantize_onnx_int8(
                 activation_type=QuantType.QUInt8,
                 weight_type=QuantType.QInt8,
                 per_channel=True,
+                calibrate_method=method_map[calib_method],
+                extra_options=extra_opts if extra_opts else None,
             )
         else:
             quantize_dynamic(
@@ -314,6 +439,21 @@ def main() -> None:
         "--quant-mode", type=str, default="dynamic", choices=["dynamic", "static"]
     )
     parser.add_argument("--calib-dir", type=str, default=None)
+    parser.add_argument(
+        "--calib-protocol",
+        type=str,
+        default=None,
+        help="静态量化分层校准协议文件（如 stage_a_train.txt），按域与攻击类型均衡抽样",
+    )
+    parser.add_argument("--calib-datasets-root", type=str, default="./datasets")
+    parser.add_argument("--calib-samples", type=int, default=400)
+    parser.add_argument(
+        "--calib-method",
+        type=str,
+        default="entropy",
+        choices=["minmax", "entropy", "percentile", "distribution"],
+        help="静态量化激活范围校准算法（默认 entropy，对 PReLU/Rep-CDC 离群值更稳健）",
+    )
     parser.add_argument(
         "--temperature",
         type=float,
@@ -390,6 +530,10 @@ def main() -> None:
         temperature=temperature,
         pix_fusion_alpha=pix_alpha,
         use_clahe=use_clahe,
+        calib_protocol=args.calib_protocol,
+        calib_datasets_root=args.calib_datasets_root,
+        calib_samples=args.calib_samples,
+        calib_method=args.calib_method,
     )
     int8_kb = os.path.getsize(args.output_int8) / 1024.0
     print(
