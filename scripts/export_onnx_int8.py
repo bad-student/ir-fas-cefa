@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -30,7 +30,12 @@ from ir_fas.dataset import (
     load_cefa_protocol,
     read_ir_grayscale,
 )
-from ir_fas.model import IRMiniFASNetCDC, build_ir_minifas_cdc, summarize_edge_budget
+from ir_fas.model import (
+    IRFASNetV2,
+    IRMiniFASNetCDC,
+    build_ir_fas_model,
+    summarize_edge_budget,
+)
 from ir_fas.preprocess import apply_foreground_clahe
 
 
@@ -40,9 +45,10 @@ def load_trained_model(
     width_mult: float = 1.0,
     cdc_theta: float = 0.7,
     pix_fusion_alpha: Optional[float] = None,
-) -> Tuple[IRMiniFASNetCDC, int, Dict[str, object]]:
+) -> Tuple[Union[IRMiniFASNetCDC, IRFASNetV2], int, Dict[str, object]]:
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config", ckpt.get("args", {}))
+    arch = str(cfg.get("arch", "ir_minifas_cdc"))
     input_size = int(cfg.get("input_size", input_size))
     width_mult = float(cfg.get("width_mult", width_mult))
     cdc_theta = float(cfg.get("cdc_theta", cdc_theta))
@@ -52,7 +58,8 @@ def load_trained_model(
         else float(cfg.get("pix_fusion_alpha", 0.0))
     )
 
-    model = build_ir_minifas_cdc(
+    model = build_ir_fas_model(
+        arch=arch,
         input_size=input_size,
         num_channels=int(cfg.get("num_channels", 1)),
         num_classes=int(cfg.get("num_classes", 2)),

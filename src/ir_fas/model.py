@@ -673,6 +673,372 @@ class IRMiniFASNetCDC(nn.Module):
         return deploy_model
 
 
+def _make_divisible(v: float, divisor: int = 16, min_value: Optional[int] = None) -> int:
+    if min_value is None:
+        min_value = divisor
+    new_v = max(min_value, int(v + divisor / 2) // divisor * divisor)
+    if new_v < 0.9 * v:
+        new_v += divisor
+    return int(new_v)
+
+
+class InvertedResidualReLU6(nn.Module):
+    """INT8-friendly inverted residual block with bounded ReLU6 & optional SE."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        expand_ratio: float = 3.0,
+        use_se: bool = False,
+        se_reduction: int = 4,
+        use_cdc: bool = False,
+        cdc_theta: float = 0.0,
+    ) -> None:
+        super().__init__()
+        mid_channels = _make_divisible(in_channels * expand_ratio, divisor=16)
+        self.use_residual = stride == 1 and in_channels == out_channels
+
+        layers: List[nn.Module] = []
+        if mid_channels != in_channels:
+            layers.extend(
+                [
+                    nn.Conv2d(in_channels, mid_channels, kernel_size=1, bias=False),
+                    nn.BatchNorm2d(mid_channels),
+                    nn.ReLU6(inplace=True),
+                ]
+            )
+
+        if use_cdc and cdc_theta > 0.0:
+            dw_conv: nn.Module = RepCDC2d(
+                mid_channels,
+                mid_channels,
+                kernel_size=3,
+                stride=stride,
+                padding=1,
+                groups=mid_channels,
+                bias=False,
+                theta=cdc_theta,
+            )
+        else:
+            dw_conv = nn.Conv2d(
+                mid_channels,
+                mid_channels,
+                kernel_size=3,
+                stride=stride,
+                padding=1,
+                groups=mid_channels,
+                bias=False,
+            )
+        layers.extend(
+            [
+                dw_conv,
+                nn.BatchNorm2d(mid_channels),
+                nn.ReLU6(inplace=True),
+                nn.Conv2d(mid_channels, out_channels, kernel_size=1, bias=False),
+                nn.BatchNorm2d(out_channels),
+            ]
+        )
+        self.block = nn.Sequential(*layers)
+        self.se: Optional[SEModule] = (
+            SEModule(out_channels, reduction=se_reduction) if use_se else None
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.block(x)
+        if self.se is not None:
+            out = self.se(out)
+        if self.use_residual:
+            return x + out
+        return out
+
+
+class IRFASNetV2(nn.Module):
+    """Stage-B INT8-friendly multi-scale IR anti-spoofing backbone (ReLU6, regular channels).
+
+    Key upgrades over IRMiniFASNetCDC (Stage A):
+      1. Zero PReLU: bounded ReLU6 activations throughout for near-lossless static INT8 PTQ.
+      2. Regular 16-aligned channels (no narrow 13/26 bottlenecks) for SIMD/NPU efficiency.
+      3. Multi-scale fusion across Stage 1 (32x32), Stage 2 (16x16), and Stage 3 (8x8)
+         with position-invariant AdaptiveAvgPool2d(1) to eliminate fixed-grid shortcuts.
+      4. Same deploy/reparameterization/aux-head API as IRMiniFASNetCDC.
+    """
+
+    def __init__(
+        self,
+        num_channels: int = 1,
+        num_classes: int = 2,
+        embedding_size: int = 256,
+        dropout_prob: float = 0.25,
+        cdc_theta: float = 0.0,
+        width_mult: float = 1.0,
+        include_aux_heads: bool = True,
+        include_ft_head: bool = False,
+        include_pix_head: bool = True,
+        pix_fusion_alpha: float = 0.0,
+    ) -> None:
+        super().__init__()
+        if not (0.0 <= pix_fusion_alpha <= 1.0):
+            raise ValueError(
+                f"pix_fusion_alpha must be in [0.0, 1.0], got {pix_fusion_alpha}"
+            )
+        self.num_channels = num_channels
+        self.num_classes = num_classes
+        self.embedding_size = embedding_size
+        self.cdc_theta = float(cdc_theta)
+        self.include_aux_heads = include_aux_heads
+        self.include_ft_head = include_ft_head
+        self.include_pix_head = include_pix_head
+        self.pix_fusion_alpha = float(pix_fusion_alpha)
+
+        c_stem = _make_divisible(32 * width_mult, divisor=16)
+        c_s1 = _make_divisible(48 * width_mult, divisor=16)
+        c_s2 = _make_divisible(96 * width_mult, divisor=16)
+        c_s3 = _make_divisible(160 * width_mult, divisor=16)
+        c_s4 = _make_divisible(256 * width_mult, divisor=16)
+        c_p1 = _make_divisible(64 * width_mult, divisor=16)
+        c_p2 = _make_divisible(96 * width_mult, divisor=16)
+
+        use_cdc_early = self.cdc_theta > 0.0
+        stem_conv: nn.Module = (
+            RepCDC2d(
+                num_channels,
+                c_stem,
+                kernel_size=3,
+                stride=2,
+                padding=1,
+                bias=False,
+                theta=self.cdc_theta,
+            )
+            if use_cdc_early
+            else nn.Conv2d(
+                num_channels, c_stem, kernel_size=3, stride=2, padding=1, bias=False
+            )
+        )
+        # 128 -> 64
+        self.stem = nn.Sequential(
+            stem_conv,
+            nn.BatchNorm2d(c_stem),
+            nn.ReLU6(inplace=True),
+            InvertedResidualReLU6(
+                c_stem,
+                c_stem,
+                stride=1,
+                expand_ratio=1.0,
+                use_se=False,
+                use_cdc=use_cdc_early,
+                cdc_theta=self.cdc_theta,
+            ),
+        )
+
+        # Stage 1: 64 -> 32
+        self.stage1 = nn.Sequential(
+            InvertedResidualReLU6(
+                c_stem, c_s1, stride=2, expand_ratio=3.0, use_se=False,
+                use_cdc=use_cdc_early, cdc_theta=self.cdc_theta,
+            ),
+            InvertedResidualReLU6(
+                c_s1, c_s1, stride=1, expand_ratio=3.0, use_se=False,
+                use_cdc=use_cdc_early, cdc_theta=self.cdc_theta,
+            ),
+            InvertedResidualReLU6(
+                c_s1, c_s1, stride=1, expand_ratio=3.0, use_se=True,
+                use_cdc=use_cdc_early, cdc_theta=self.cdc_theta,
+            ),
+        )
+
+        # Stage 2: 32 -> 16
+        self.stage2 = nn.Sequential(
+            InvertedResidualReLU6(
+                c_s1, c_s2, stride=2, expand_ratio=4.0, use_se=False,
+                use_cdc=use_cdc_early, cdc_theta=self.cdc_theta,
+            ),
+            InvertedResidualReLU6(
+                c_s2, c_s2, stride=1, expand_ratio=3.0, use_se=False,
+            ),
+            InvertedResidualReLU6(
+                c_s2, c_s2, stride=1, expand_ratio=3.0, use_se=True,
+            ),
+            InvertedResidualReLU6(
+                c_s2, c_s2, stride=1, expand_ratio=3.0, use_se=True,
+            ),
+        )
+
+        # Stage 3: 16 -> 8
+        self.stage3 = nn.Sequential(
+            InvertedResidualReLU6(
+                c_s2, c_s3, stride=2, expand_ratio=4.0, use_se=False,
+            ),
+            InvertedResidualReLU6(
+                c_s3, c_s3, stride=1, expand_ratio=3.0, use_se=False,
+            ),
+            InvertedResidualReLU6(
+                c_s3, c_s3, stride=1, expand_ratio=3.0, use_se=True,
+            ),
+            InvertedResidualReLU6(
+                c_s3, c_s3, stride=1, expand_ratio=3.0, use_se=True,
+            ),
+        )
+
+        # Stage 4 projection: 8x8
+        self.stage4 = nn.Sequential(
+            nn.Conv2d(c_s3, c_s4, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c_s4),
+            nn.ReLU6(inplace=True),
+        )
+
+        # Multi-scale global pooling projections
+        self.ms_proj1 = nn.Sequential(
+            nn.Conv2d(c_s1, c_p1, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c_p1),
+            nn.ReLU6(inplace=True),
+        )
+        self.ms_proj2 = nn.Sequential(
+            nn.Conv2d(c_s2, c_p2, kernel_size=1, bias=False),
+            nn.BatchNorm2d(c_p2),
+            nn.ReLU6(inplace=True),
+        )
+        self.gap = nn.AdaptiveAvgPool2d(1)
+        self.flatten = Flatten()
+
+        fused_dim = c_p1 + c_p2 + c_s4
+        self.linear = nn.Linear(fused_dim, embedding_size, bias=False)
+        self.bn = nn.BatchNorm1d(embedding_size)
+        self.head_act = nn.ReLU6(inplace=True)
+        self.dropout = nn.Dropout(p=dropout_prob)
+        self.logits = nn.Linear(embedding_size, num_classes, bias=True)
+
+        if include_aux_heads:
+            self.ft_generator: Optional[FTGenerator] = (
+                FTGenerator(in_channels=c_s2, out_channels=1)
+                if include_ft_head
+                else None
+            )
+            self.pix_head: Optional[PixBiSHead] = (
+                PixBiSHead(in_channels=c_s2) if include_pix_head else None
+            )
+        else:
+            self.ft_generator = None
+            self.pix_head = None
+
+        self._initialize_weights()
+
+    def _initialize_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                if m.out_channels == 1:
+                    nn.init.normal_(m.weight, std=0.01)
+                else:
+                    nn.init.kaiming_normal_(
+                        m.weight, mode="fan_out", nonlinearity="relu"
+                    )
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, std=0.01)
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+
+    def forward(
+        self, x: torch.Tensor, return_aux: bool = False
+    ) -> Union[
+        torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]
+    ]:
+        x = self.stem(x)
+        feat_s1 = self.stage1(x)
+        feat_s2 = self.stage2(feat_s1)
+        feat_s3 = self.stage3(feat_s2)
+        feat_s4 = self.stage4(feat_s3)
+
+        g1 = self.flatten(self.gap(self.ms_proj1(feat_s1)))
+        g2 = self.flatten(self.gap(self.ms_proj2(feat_s2)))
+        g4 = self.flatten(self.gap(feat_s4))
+        fused = torch.cat([g1, g2, g4], dim=1)
+
+        emb = self.head_act(self.bn(self.linear(fused)))
+        cls_logits = self.logits(self.dropout(emb))
+
+        if (
+            self.include_aux_heads
+            and (self.training or return_aux)
+            and (self.ft_generator is not None or self.pix_head is not None)
+        ):
+            ft_pred = (
+                self.ft_generator(feat_s2)
+                if self.ft_generator is not None
+                else None
+            )
+            pix_logits = (
+                self.pix_head(feat_s2) if self.pix_head is not None else None
+            )
+            return cls_logits, ft_pred, pix_logits
+
+        if not torch.jit.is_tracing() and return_aux:
+            return cls_logits, None, None
+
+        if self.pix_fusion_alpha > 0.0 and self.pix_head is not None:
+            pix_map = self.pix_head(feat_s2)
+            pix_mean = pix_map.mean(dim=(2, 3))
+            pix_2cls = torch.cat([0.5 * pix_mean, -0.5 * pix_mean], dim=1)
+            return (1.0 - self.pix_fusion_alpha) * cls_logits + (
+                self.pix_fusion_alpha * pix_2cls
+            )
+
+        return cls_logits
+
+    def reparameterize_for_deploy(
+        self,
+        temperature: float = 1.0,
+        pix_fusion_alpha: Optional[float] = None,
+    ) -> "IRFASNetV2":
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if pix_fusion_alpha is not None:
+            if not (0.0 <= pix_fusion_alpha <= 1.0):
+                raise ValueError(
+                    f"pix_fusion_alpha must be in [0.0, 1.0], got {pix_fusion_alpha}"
+                )
+            self.pix_fusion_alpha = float(pix_fusion_alpha)
+        self.eval()
+        for module in self.modules():
+            if isinstance(module, RepCDC2d):
+                module.reparameterize()
+
+        keep_pix = self.pix_fusion_alpha > 0.0 and self.pix_head is not None
+        if temperature != 1.0:
+            with torch.no_grad():
+                self.logits.weight.div_(float(temperature))
+                if self.logits.bias is not None:
+                    self.logits.bias.div_(float(temperature))
+                if keep_pix and self.pix_head is not None:
+                    last_conv = self.pix_head.net[-1]
+                    if isinstance(last_conv, nn.Conv2d):
+                        last_conv.weight.div_(float(temperature))
+                        if last_conv.bias is not None:
+                            last_conv.bias.div_(float(temperature))
+
+        self.ft_generator = None
+        if not keep_pix:
+            self.pix_head = None
+        self.include_aux_heads = False
+        return self
+
+    def get_deploy_model(
+        self,
+        temperature: float = 1.0,
+        pix_fusion_alpha: Optional[float] = None,
+    ) -> "IRFASNetV2":
+        deploy_model = copy.deepcopy(self).cpu()
+        deploy_model.reparameterize_for_deploy(
+            temperature=temperature, pix_fusion_alpha=pix_fusion_alpha
+        )
+        return deploy_model
+
+
 def build_ir_minifas_cdc(
     input_size: int = 128,
     num_channels: int = 1,
@@ -686,7 +1052,7 @@ def build_ir_minifas_cdc(
     include_pix_head: bool = True,
     pix_fusion_alpha: float = 0.0,
 ) -> IRMiniFASNetCDC:
-    """Factory function for IR-MiniFASNet-CDC."""
+    """Factory function for IR-MiniFASNet-CDC (Stage A)."""
     conv6_kernel = get_kernel_size(input_size, input_size)
     return IRMiniFASNetCDC(
         num_channels=num_channels,
@@ -700,6 +1066,54 @@ def build_ir_minifas_cdc(
         include_ft_head=include_ft_head,
         include_pix_head=include_pix_head,
         pix_fusion_alpha=pix_fusion_alpha,
+    )
+
+
+def build_ir_fas_model(
+    arch: str = "ir_minifas_cdc",
+    input_size: int = 128,
+    num_channels: int = 1,
+    num_classes: int = 2,
+    embedding_size: int = 128,
+    dropout_prob: float = 0.75,
+    cdc_theta: float = 0.7,
+    width_mult: float = 1.0,
+    include_aux_heads: bool = True,
+    include_ft_head: bool = True,
+    include_pix_head: bool = True,
+    pix_fusion_alpha: float = 0.0,
+) -> Union[IRMiniFASNetCDC, IRFASNetV2]:
+    """Unified factory supporting Stage-A (`ir_minifas_cdc`) and Stage-B (`ir_fas_v2`)."""
+    arch_norm = arch.strip().lower()
+    if arch_norm == "ir_minifas_cdc":
+        return build_ir_minifas_cdc(
+            input_size=input_size,
+            num_channels=num_channels,
+            num_classes=num_classes,
+            embedding_size=embedding_size,
+            dropout_prob=dropout_prob,
+            cdc_theta=cdc_theta,
+            width_mult=width_mult,
+            include_aux_heads=include_aux_heads,
+            include_ft_head=include_ft_head,
+            include_pix_head=include_pix_head,
+            pix_fusion_alpha=pix_fusion_alpha,
+        )
+    if arch_norm == "ir_fas_v2":
+        return IRFASNetV2(
+            num_channels=num_channels,
+            num_classes=num_classes,
+            embedding_size=embedding_size,
+            dropout_prob=dropout_prob,
+            cdc_theta=cdc_theta,
+            width_mult=width_mult,
+            include_aux_heads=include_aux_heads,
+            include_ft_head=include_ft_head,
+            include_pix_head=include_pix_head,
+            pix_fusion_alpha=pix_fusion_alpha,
+        )
+    raise ValueError(
+        f"Unsupported arch={arch!r}, expected 'ir_minifas_cdc' or 'ir_fas_v2'"
     )
 
 

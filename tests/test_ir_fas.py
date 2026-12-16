@@ -815,6 +815,124 @@ class TestIRFASProject(unittest.TestCase):
         self.assertIsNone(ft_pred)
         self.assertIsNone(pix_logits)
 
+    def test_stage_b_ir_fas_v2_no_prelu_export_and_static_int8(self):
+        import cv2
+        from export_onnx_int8 import (
+            export_deploy_onnx,
+            load_trained_model,
+            quantize_onnx_int8,
+            verify_reparameterization_equivalence,
+        )
+        from ir_fas.inference import IRLivenessONNXPredictor
+        from ir_fas.model import build_ir_fas_model
+
+        model = build_ir_fas_model(
+            arch="ir_fas_v2",
+            input_size=128,
+            embedding_size=256,
+            dropout_prob=0.25,
+            cdc_theta=0.0,
+            include_aux_heads=True,
+            include_ft_head=False,
+            include_pix_head=True,
+        )
+        # Zero PReLU anywhere in Stage-B backbone
+        prelus = [
+            name for name, mod in model.named_modules() if isinstance(mod, torch.nn.PReLU)
+        ]
+        self.assertEqual(prelus, [])
+
+        model.train()
+        x = torch.randn(4, 1, 128, 128)
+        cls_logits, ft_pred, pix_logits = model(x, return_aux=True)
+        self.assertEqual(cls_logits.shape, (4, 2))
+        self.assertIsNone(ft_pred)
+        self.assertEqual(pix_logits.shape, (4, 1, 16, 16))
+
+        deploy = model.get_deploy_model(temperature=1.8, pix_fusion_alpha=0.0)
+        self.assertIsNone(deploy.pix_head)
+        diff = verify_reparameterization_equivalence(
+            model, deploy, input_size=128, temperature=1.8, pix_fusion_alpha=0.0
+        )
+        self.assertLess(diff, 1e-4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = os.path.join(tmp, "v2.pth")
+            torch.save(
+                {
+                    "model_state_dict": model.state_dict(),
+                    "config": {
+                        "arch": "ir_fas_v2",
+                        "input_size": 128,
+                        "embedding_size": 256,
+                        "cdc_theta": 0.0,
+                        "temperature": 1.8,
+                        "decision_threshold": 0.62,
+                    },
+                },
+                ckpt_path,
+            )
+            loaded, loaded_sz, cfg = load_trained_model(ckpt_path)
+            self.assertEqual(loaded_sz, 128)
+            self.assertEqual(cfg["arch"], "ir_fas_v2")
+
+            calib_dir = os.path.join(tmp, "calib")
+            os.makedirs(calib_dir, exist_ok=True)
+            for i in range(6):
+                img = np.random.randint(10, 240, (128, 128), dtype=np.uint8)
+                cv2.imwrite(os.path.join(calib_dir, f"ir_{i}.png"), img)
+
+            fp32_path = os.path.join(tmp, "v2_fp32.onnx")
+            int8_path = os.path.join(tmp, "v2_int8.onnx")
+            export_deploy_onnx(
+                loaded.get_deploy_model(temperature=1.8),
+                fp32_path,
+                input_size=128,
+                decision_threshold=0.62,
+                temperature=1.8,
+            )
+            quantize_onnx_int8(
+                fp32_path,
+                int8_path,
+                input_size=128,
+                quant_mode="static",
+                calib_dir=calib_dir,
+                calib_samples=6,
+                calib_method="percentile",
+                decision_threshold=0.62,
+                temperature=1.8,
+            )
+            pred = IRLivenessONNXPredictor(int8_path, input_size=128)
+            self.assertAlmostEqual(pred.threshold, 0.62, places=4)
+            out = pred.predict(np.random.randint(0, 255, (128, 128), dtype=np.uint8))
+            self.assertIn(out["status"], ("real", "spoof"))
+
+    def test_geometric_aug_and_real_domain_balanced_sampler(self):
+        from ir_fas.dataset import CeFASample, IRSpoofAugmentor
+        from train_cloud import build_real_domain_balanced_sampler
+
+        aug = IRSpoofAugmentor(input_size=128, p_geom_aug=1.0, p_ir_illum=0.0, p_occlusion=0.0)
+        img = np.full((128, 128), 120, dtype=np.uint8)
+        out1, _, _, _ = aug(img, label=0, attack_type="real", is_train=True, seed=123)
+        out2, _, _, _ = aug(img, label=0, attack_type="real", is_train=True, seed=123)
+        self.assertEqual(out1.shape, (128, 128))
+        self.assertEqual(out1.dtype, np.uint8)
+        np.testing.assert_array_equal(out1, out2)
+
+        samples = (
+            [CeFASample("CASIA_CeFA/r.jpg", 0, "real")] * 100
+            + [CeFASample("CASIA_SURF/r.jpg", 0, "real")] * 10
+            + [CeFASample("CASIA_CeFA/p.jpg", 1, "print_curved")] * 80
+            + [CeFASample("CASIA_SURF/a.jpg", 1, "04_en_b")] * 20
+        )
+        sampler = build_real_domain_balanced_sampler(samples)
+        w = np.asarray(sampler.weights, dtype=np.float64)
+        self.assertAlmostEqual(float(w[:100].sum()), 0.25, places=6)
+        self.assertAlmostEqual(float(w[100:110].sum()), 0.25, places=6)
+        # Spoof keeps natural 80:20 ratio inside the 0.50 spoof mass
+        self.assertAlmostEqual(float(w[110:190].sum()), 0.40, places=6)
+        self.assertAlmostEqual(float(w[190:210].sum()), 0.10, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

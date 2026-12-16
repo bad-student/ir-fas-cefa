@@ -16,6 +16,7 @@ def get_kernel_size(height: int, width: int) -> Tuple[int, int]:
 class IRFASConfig:
     """Hyperparameters and configuration for IR-MiniFASNet-CDC."""
 
+    arch: str = "ir_minifas_cdc"
     input_size: int = 128
     num_channels: int = 1
     num_classes: int = 2
@@ -35,6 +36,7 @@ class IRFASConfig:
     lambda_ft: float = 0.0
     focal_gamma: float = 0.0
     label_smoothing: float = 0.05
+    ema_decay: float = 0.0
 
     # 温度缩放校准与固定判决阈值：应在独立开发集上拟合，导出时折叠进 logits 权重
     temperature: float = 1.0
@@ -53,6 +55,7 @@ class IRFASConfig:
     p_ir_illum: float = 0.70
     p_eye_cutout: float = 0.0
     p_real_glare_blur: float = 0.0
+    p_geom_aug: float = 0.0
 
     # Dataset settings ("cefa": 1=Real,0=Spoof -> mapped to 0=Real,1=Spoof)
     label_mode: str = "cefa"

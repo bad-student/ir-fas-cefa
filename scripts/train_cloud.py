@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import math
 import os
@@ -50,7 +51,30 @@ from ir_fas.dataset import (
 )
 from ir_fas.losses import IRMultiTaskLoss
 from ir_fas.metrics import compute_iso_metrics, fit_temperature_scaling
-from ir_fas.model import build_ir_minifas_cdc, summarize_edge_budget
+from ir_fas.model import build_ir_fas_model, summarize_edge_budget
+
+
+class ModelEMA:
+    """Exponential Moving Average of model weights & BN buffers for stable convergence."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.995) -> None:
+        self.decay = float(decay)
+        self.ema = copy.deepcopy(model).eval()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+        self.updates = 0
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            src = msd[k].detach()
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                v.copy_(src)
 
 
 def set_seed(seed: int) -> None:
@@ -78,6 +102,35 @@ def build_balanced_sampler(
     return WeightedRandomSampler(
         weights=sample_weights, num_samples=n_draw, replacement=True
     )
+
+
+def build_real_domain_balanced_sampler(
+    samples: List[CeFASample],
+    num_samples: Optional[int] = None,
+) -> WeightedRandomSampler:
+    """Balance 50% Real (split evenly across CeFA/SURF) + 50% Spoof (natural proportions, no 04/05/06 oversampling)."""
+    real_groups: Dict[str, int] = {}
+    n_spoof = 0
+    tags: List[str] = []
+    for s in samples:
+        if s.label == 0:
+            dom = "surf" if "CASIA_SURF" in s.ir_path.replace("\\", "/") else "cefa"
+            tag = f"real_{dom}"
+            real_groups[tag] = real_groups.get(tag, 0) + 1
+            tags.append(tag)
+        else:
+            n_spoof += 1
+            tags.append("spoof")
+
+    per_real_dom = 0.5 / max(1, len(real_groups))
+    weights: List[float] = []
+    for tag in tags:
+        if tag == "spoof":
+            weights.append(0.5 / max(1, n_spoof))
+        else:
+            weights.append(per_real_dom / max(1, real_groups[tag]))
+    n_draw = int(num_samples) if (num_samples and num_samples > 0) else len(weights)
+    return WeightedRandomSampler(weights=weights, num_samples=n_draw, replacement=True)
 
 
 def _sample_balance_group(sample: CeFASample) -> Tuple[int, str]:
@@ -139,6 +192,35 @@ def build_attack_balanced_sampler(
     return WeightedRandomSampler(
         weights=sample_weights, num_samples=n_draw, replacement=True
     )
+
+
+def build_real_domain_balanced_sampler(
+    samples: List[CeFASample],
+    num_samples: Optional[int] = None,
+) -> WeightedRandomSampler:
+    """Balance 50% Real (split evenly across CeFA/SURF) + 50% Spoof (natural proportions, no 04/05/06 oversampling)."""
+    real_groups: Dict[str, int] = {}
+    n_spoof = 0
+    tags: List[str] = []
+    for s in samples:
+        if s.label == 0:
+            dom = "surf" if "CASIA_SURF" in s.ir_path.replace("\\", "/") else "cefa"
+            tag = f"real_{dom}"
+            real_groups[tag] = real_groups.get(tag, 0) + 1
+            tags.append(tag)
+        else:
+            n_spoof += 1
+            tags.append("spoof")
+
+    per_real_dom = 0.5 / max(1, len(real_groups))
+    weights: List[float] = []
+    for tag in tags:
+        if tag == "spoof":
+            weights.append(0.5 / max(1, n_spoof))
+        else:
+            weights.append(per_real_dom / max(1, real_groups[tag]))
+    n_draw = int(num_samples) if (num_samples and num_samples > 0) else len(weights)
+    return WeightedRandomSampler(weights=weights, num_samples=n_draw, replacement=True)
 
 
 def compute_selection_score(
@@ -233,7 +315,9 @@ def train(args: argparse.Namespace) -> None:
     cfg = IRFASConfig.from_json(args.config) if args.config else IRFASConfig()
     # CLI overrides
     for field in (
+        "arch",
         "input_size",
+        "embedding_size",
         "width_mult",
         "cdc_theta",
         "dropout",
@@ -247,6 +331,7 @@ def train(args: argparse.Namespace) -> None:
         "lambda_ft",
         "focal_gamma",
         "label_smoothing",
+        "ema_decay",
         "decision_threshold",
         "pix_fusion_alpha",
         "use_clahe",
@@ -258,6 +343,7 @@ def train(args: argparse.Namespace) -> None:
         "p_ir_illum",
         "p_eye_cutout",
         "p_real_glare_blur",
+        "p_geom_aug",
         "label_mode",
         "seed",
     ):
@@ -338,6 +424,7 @@ def train(args: argparse.Namespace) -> None:
             p_ir_illum=cfg.p_ir_illum,
             p_eye_cutout=cfg.p_eye_cutout,
             p_real_glare_blur=cfg.p_real_glare_blur,
+            p_geom_aug=cfg.p_geom_aug,
             use_clahe=cfg.use_clahe,
         )
         use_ft = cfg.lambda_ft > 0.0
@@ -359,7 +446,15 @@ def train(args: argparse.Namespace) -> None:
             compute_ft=False,
             use_clahe=cfg.use_clahe,
         )
-        if args.attack_balanced_sampler:
+        if args.real_domain_balanced_sampler:
+            train_sampler = build_real_domain_balanced_sampler(
+                train_samples, num_samples=args.max_samples_per_epoch
+            )
+            print(
+                f"[Sampler] Using real-domain balanced sampler (natural spoof proportions, "
+                f"num_samples={len(train_sampler)}/epoch)"
+            )
+        elif args.attack_balanced_sampler:
             train_sampler = build_attack_balanced_sampler(
                 train_samples, num_samples=args.max_samples_per_epoch
             )
@@ -432,7 +527,8 @@ def train(args: argparse.Namespace) -> None:
         pin_memory=(device.type == "cuda"),
     )
 
-    model = build_ir_minifas_cdc(
+    model = build_ir_fas_model(
+        arch=cfg.arch,
         input_size=cfg.input_size,
         num_channels=cfg.num_channels,
         num_classes=cfg.num_classes,
@@ -445,14 +541,19 @@ def train(args: argparse.Namespace) -> None:
         include_pix_head=(cfg.lambda_pix > 0.0),
         pix_fusion_alpha=cfg.pix_fusion_alpha,
     ).to(device)
+    ema: Optional[ModelEMA] = (
+        ModelEMA(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
+    )
+    if ema is not None:
+        print(f"[EMA] Enabled ModelEMA (decay={cfg.ema_decay})")
 
     budget = summarize_edge_budget(
         model.get_deploy_model(pix_fusion_alpha=cfg.pix_fusion_alpha),
         input_size=cfg.input_size,
     )
     print(
-        f"[Edge Budget] Deploy Params: {budget['params_M']:.2f}M | "
-        f"MACs: {budget['macs_M']:.2f}M (after Rep-CDC fold & aux pruning)"
+        f"[Edge Budget] Arch: {cfg.arch} | Deploy Params: {budget['params_M']:.2f}M | "
+        f"MACs: {budget['macs_M']:.2f}M (after deploy fold & aux pruning)"
     )
 
     criterion = IRMultiTaskLoss(
@@ -501,7 +602,10 @@ def train(args: argparse.Namespace) -> None:
 
     if args.resume and os.path.isfile(args.resume):
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state_dict"])
+        raw_sd = ckpt.get("raw_model_state_dict") or ckpt["model_state_dict"]
+        model.load_state_dict(raw_sd)
+        if ema is not None and ckpt.get("ema_state_dict") is not None:
+            ema.ema.load_state_dict(ckpt["ema_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         if "scheduler_state_dict" in ckpt:
@@ -547,6 +651,8 @@ def train(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
             scaler.step(optimizer)
             scaler.update()
+            if ema is not None:
+                ema.update(model)
 
             for k in running:
                 running[k] += stats[k]
@@ -555,12 +661,13 @@ def train(args: argparse.Namespace) -> None:
         scheduler.step()
         avg_train = {k: v / max(1, steps) for k, v in running.items()}
 
+        eval_model = ema.ema if ema is not None else model
         val_metrics = evaluate_epoch(
-            model, val_loader, device, threshold=cfg.decision_threshold
+            eval_model, val_loader, device, threshold=cfg.decision_threshold
         )
         cross_metrics = (
             evaluate_epoch(
-                model, cross_val_loader, device, threshold=cfg.decision_threshold
+                eval_model, cross_val_loader, device, threshold=cfg.decision_threshold
             )
             if cross_val_loader is not None
             else None
@@ -609,7 +716,9 @@ def train(args: argparse.Namespace) -> None:
         next_best_acer = min(best_acer, float(val_metrics["acer"]))
         ckpt_payload = {
             "epoch": epoch + 1,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": eval_model.state_dict(),
+            "raw_model_state_dict": model.state_dict() if ema is not None else None,
+            "ema_state_dict": ema.ema.state_dict() if ema is not None else None,
             "optimizer_state_dict": optimizer.state_dict(),
             "scheduler_state_dict": scheduler.state_dict(),
             "select_metric": select_metric,
@@ -739,7 +848,15 @@ def parse_args() -> argparse.Namespace:
         "--label-mode", type=str, default=None, choices=["cefa", "repo", "auto"]
     )
     parser.add_argument("--output-dir", type=str, default="./output/ir_cefa")
+    parser.add_argument(
+        "--arch",
+        type=str,
+        default=None,
+        choices=["ir_minifas_cdc", "ir_fas_v2"],
+        help="模型骨干架构（Stage A=ir_minifas_cdc，Stage B=ir_fas_v2）",
+    )
     parser.add_argument("--input-size", type=int, default=None)
+    parser.add_argument("--embedding-size", type=int, default=None)
     parser.add_argument("--width-mult", type=float, default=None)
     parser.add_argument("--cdc-theta", type=float, default=None)
     parser.add_argument("--dropout", type=float, default=None)
@@ -753,6 +870,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lambda-ft", type=float, default=None)
     parser.add_argument("--focal-gamma", type=float, default=None)
     parser.add_argument("--label-smoothing", type=float, default=None)
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=None,
+        help="ModelEMA 衰减系数（0.0=关闭，Stage B 推荐 0.995）",
+    )
     parser.add_argument(
         "--decision-threshold",
         type=float,
@@ -790,12 +913,23 @@ def parse_args() -> argparse.Namespace:
         help="真人鲁棒性增强概率：模拟眼镜反光/暗灰模糊，降低误拒（默认 0.0，推荐 0.30）",
     )
     parser.add_argument(
+        "--p-geom-aug",
+        type=float,
+        default=None,
+        help="轻量对称几何增强概率（±8°旋转/±8%缩放/±6%平移，默认 0.0，Stage B 推荐 0.50）",
+    )
+    parser.add_argument(
         "--max-samples-per-epoch",
         type=int,
         default=None,
         help="配合均衡采样器限制每 epoch 抽样总数（如 80000，抑制冗余帧过拟合并提速）",
     )
     parser.add_argument("--balanced-sampler", action="store_true")
+    parser.add_argument(
+        "--real-domain-balanced-sampler",
+        action="store_true",
+        help="50%% 真人按 CeFA/SURF 域均分 + 50%% 假脸保持自然分布（不过采样 04/05/06）",
+    )
     parser.add_argument(
         "--attack-balanced-sampler",
         action="store_true",

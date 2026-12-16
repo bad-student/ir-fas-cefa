@@ -580,6 +580,7 @@ class IRSpoofAugmentor:
         p_ir_illum: float = 0.70,
         p_eye_cutout: float = 0.0,
         p_real_glare_blur: float = 0.0,
+        p_geom_aug: float = 0.0,
         use_clahe: bool = False,
     ) -> None:
         self.input_size = input_size
@@ -592,7 +593,31 @@ class IRSpoofAugmentor:
         self.p_ir_illum = p_ir_illum
         self.p_eye_cutout = p_eye_cutout
         self.p_real_glare_blur = p_real_glare_blur
+        self.p_geom_aug = p_geom_aug
         self.use_clahe = use_clahe
+
+    def apply_geometric_jitter(
+        self, img: np.ndarray, py_rng: Any = random
+    ) -> np.ndarray:
+        """Mild symmetric affine jitter (rotation/scale/translation) to break fixed-grid shortcuts
+        and improve robustness to real-world face detector box jitter.
+        """
+        h, w = img.shape[:2]
+        angle = py_rng.uniform(-8.0, 8.0)
+        scale = py_rng.uniform(0.92, 1.08)
+        tx = py_rng.uniform(-0.06, 0.06) * w
+        ty = py_rng.uniform(-0.06, 0.06) * h
+        mat = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angle, scale)
+        mat[0, 2] += tx
+        mat[1, 2] += ty
+        return cv2.warpAffine(
+            img,
+            mat,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
 
     def apply_sunglass_or_mask_occlusion(
         self, img: np.ndarray, py_rng: Any = random
@@ -869,6 +894,9 @@ class IRSpoofAugmentor:
 
         if py_rng.random() < 0.5:
             img = cv2.flip(img, 1)
+
+        if self.p_geom_aug > 0.0 and py_rng.random() < self.p_geom_aug:
+            img = self.apply_geometric_jitter(img, py_rng=py_rng)
 
         if py_rng.random() < self.p_occlusion:
             img = self.apply_sunglass_or_mask_occlusion(img, py_rng=py_rng)
